@@ -1,0 +1,35 @@
+name = "agent-guardrails-kit"
+main = "src/index.js"
+compatibility_date = "2026-12-27"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[ai]
+binding = "AI"
+
+# SQLite-backed Durable Object (Workers Free plan compatible) for atomic idempotency,
+# two-phase human approval gates, per-session rate/token budgets, and UTC audit trails.
+[[durable_objects.bindings]]
+name = "GUARDRAILS_LEDGER"
+class_name = "GuardrailsLedgerDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GuardrailsLedgerDO"]
+
+# Optional: distributed KV namespace for edge IP rate limiting across all isolates.
+# Create with `npx wrangler kv namespace create RATE_LIMITER` and uncomment below.
+# When omitted, the Worker falls back to an isolate-local sliding counter while
+# GuardrailsLedgerDO continues enforcing atomic per-session budgets in SQLite.
+# [[kv_namespaces]]
+# binding = "RATE_LIMITER"
+# id = "<YOUR_KV_NAMESPACE_ID>"
+
+# Optional production hardening vars:
+# [vars]
+# ALLOWED_ORIGINS = "https://your-app.example.com"
+# ENVIRONMENT = "production"

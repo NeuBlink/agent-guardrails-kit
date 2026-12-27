@@ -1,0 +1,74 @@
+name: Adversarial Guardrails & MCP Evals
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "Target Guardrails Worker base URL"
+        required: false
+        default: "https://neublink-api.krysp.workers.dev"
+  schedule:
+    - cron: "0 9 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adversarial-evals-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  evals:
+    name: 30-Test Live Adversarial & MCP Conformance Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run 30-test adversarial & MCP eval suite
+        env:
+          NEUBLINK_API_URL: ${{ inputs.api_url || 'https://neublink-api.krysp.workers.dev' }}
+          EVAL_OUTPUT_PATH: eval-scorecard.json
+        run: node evals/run-evals.mjs
+
+      - name: Publish scorecard summary
+        if: always()
+        run: |
+          if [ -f eval-scorecard.json ]; then
+            node -e '
+              const fs = require("node:fs");
+              const s = JSON.parse(fs.readFileSync("eval-scorecard.json", "utf8"));
+              const lines = [
+                "## Adversarial Guardrails & MCP Eval Scorecard",
+                "",
+                `- **Target:** \`${s.target}\``,
+                `- **Result:** **${s.passed}/${s.totalTests} passed** (${s.passRatePct}%)`,
+                `- **Latency:** P50 \`${s.p50LatencyMs}ms\` · P95 \`${s.p95LatencyMs}ms\``,
+                `- **Run ID:** \`${s.runId}\``,
+                "",
+                "| Test ID | Category | Status | Duration |",
+                "| :--- | :--- | :---: | ---: |",
+                ...s.results.map(r => `| \`${r.id}\` | \`${r.category}\` | ${r.passed ? "PASS" : "FAIL"} | ${r.durationMs}ms |`),
+              ];
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+            '
+          fi
+
+      - name: Upload eval-scorecard.json artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-scorecard-${{ github.run_number }}
+          path: eval-scorecard.json
+          if-no-files-found: warn
+          retention-days: 30
