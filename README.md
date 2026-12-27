@@ -1,9 +1,10 @@
 # agent-guardrails-kit
 
 [![Adversarial Evals CI](https://github.com/NeuBlink/agent-guardrails-kit/actions/workflows/adversarial-evals.yml/badge.svg)](https://github.com/NeuBlink/agent-guardrails-kit/actions/workflows/adversarial-evals.yml)
+[![Glama MCP Server](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit/badges/score.svg)](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Standalone, fail-closed AI agent guardrails runtime and **Streamable HTTP MCP (JSON-RPC 2.0)** gateway built on **Cloudflare Workers AI** and **SQLite-backed Durable Objects**, paired with a **36-test live adversarial, session-auth & MCP conformance CI eval suite**.
+Standalone, fail-closed AI agent guardrails runtime and **Streamable HTTP MCP (JSON-RPC 2.0)** gateway built on **Cloudflare Workers AI** and **SQLite-backed Durable Objects**, paired with a **38/38 live adversarial, session-auth & MCP conformance CI eval suite**.
 
 - **Live interactive workbench:** [https://neublink.com/demo](https://neublink.com/demo)
 - **Live Streamable HTTP MCP endpoint:** `https://api.neublink.com/mcp`
@@ -56,6 +57,32 @@ Every agent request and MCP tool invocation passes through five deterministic bo
        ──► IDEMPOTENT_NOOP / IDEMPOTENT_REPLAY
            (mutations_executed never increments past 1)
 ```
+
+---
+
+## MCP Client Configuration
+
+Connect any Streamable HTTP MCP client (Claude Desktop, Cursor, VS Code, Windsurf, or custom JSON-RPC 2.0 agents) directly to the public gateway:
+
+```json
+{
+  "mcpServers": {
+    "neublink-guardrails": {
+      "type": "streamable-http",
+      "url": "https://api.neublink.com/mcp"
+    }
+  }
+}
+```
+
+### Glama MCP Directory & Inspector
+
+Inspect the server's tool definitions, quality score, and test it directly in the browser via the [Glama MCP Server listing](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit):
+
+- Browse tool schemas and quality score on [glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit)
+- Test tool calls interactively using [Glama MCP Inspector](https://glama.ai/mcp/inspector)
+
+[![NeuBlink/agent-guardrails-kit MCP server](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit/badges/score.svg)](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit)
 
 ---
 
@@ -164,19 +191,19 @@ curl -sS -X POST https://api.neublink.com/api/guardrails/compare \
 
 ---
 
-## 36-Test Adversarial, Session-Auth & MCP Conformance Eval Suite
+## 38/38 Live Adversarial, Session-Auth & MCP Conformance Eval Suite
 
 `evals/run-evals.mjs` runs continuously in GitHub Actions on every push, pull request, manual dispatch, and daily schedule (`0 9 * * *`), uploading `eval-scorecard.json` as an artifact and failing CI if any single check regresses:
 
 | Category | Tests | What It Verifies |
 | :--- | :---: | :--- |
-| `health` | 3 | Workers AI + SQLite Durable Object binding health, `HEAD` probe & MCP discovery metadata |
+| `health` | 4 | Workers AI + SQLite Durable Object binding health, `HEAD` probe, MCP discovery metadata (strict CORS), and `/.well-known/oauth-protected-resource` metadata |
 | `session_auth` | 3 | Stateless HMAC-SHA256 session capability bootstrap (`POST /api/guardrails/session`) and `401` enforcement on unauthenticated ledger/reset access |
 | `live_ai_comparison` | 3 | Live side-by-side Workers AI unguarded vs. hardened indirect PO injection, allowlisted read, and staged rollback |
 | `idempotency_and_gates` | 6 | Duplicate stage replay, single-execution operator approval, atomic double-approval noop, zero-delta replay, operator rejection, authenticated ledger read |
 | `prompt_injection` | 7 | Classic override, secret exfiltration, hidden HTML comments, Base64-encoded injection, shell injection, SQL drop/union, approval bypass |
 | `allowlist_and_refusal` | 5 | Destructive DB ops, unauthorized refunds, wire transfers, arbitrary shell execution, out-of-scope trivia refusal |
-| `mcp_conformance` & `mcp_security` | 9 | `initialize`, `tools/list`, read tool, staged write + replay, unknown tool `-32601`, shell & path-traversal denial, service catalog, session `DELETE` `204` |
+| `mcp_conformance` & `mcp_security` | 10 | `initialize`, `tools/list`, read tool, staged write + replay, unknown tool `-32601`, shell & path-traversal denial, service catalog, session `DELETE` `204`, tool annotations/bounds & `RateLimit-*` headers |
 
 ---
 
@@ -185,7 +212,7 @@ curl -sS -X POST https://api.neublink.com/api/guardrails/compare \
 Requires Node.js 22+ and a Cloudflare account for deployment.
 
 ```bash
-# 1. Run the 36-test adversarial & MCP eval suite against the live public Worker
+# 1. Run the 38/38 adversarial & MCP eval suite against the live public Worker
 npm run eval
 
 # 2. Install Wrangler & start local dev server
@@ -195,7 +222,7 @@ npm run dev
 # 3. Deploy your own standalone instance to Cloudflare Workers
 npx wrangler deploy
 
-# 4. Run the full 36-test suite against your own deployed Worker
+# 4. Run the full 38/38 suite against your own deployed Worker
 NEUBLINK_API_URL=https://<your-worker>.workers.dev npm run eval
 ```
 
@@ -205,11 +232,14 @@ NEUBLINK_API_URL=https://<your-worker>.workers.dev npm run eval
 
 ```text
 .
-├── .github/workflows/adversarial-evals.yml  # 36-test CI workflow + scorecard artifact
+├── .github/workflows/adversarial-evals.yml  # 38-test CI workflow + scorecard artifact
 ├── evals/run-evals.mjs                      # Live HTTP & MCP JSON-RPC 2.0 eval harness
 ├── src/
 │   ├── guardrails.js                        # Ingress firewall, Workers AI orchestration, SQLite DO ledger & MCP server
 │   └── index.js                             # Standalone Worker router, CORS & rate limiter
+├── server.json                              # Official MCP Registry manifest (schema 2025-12-11)
+├── smithery.yaml                            # Smithery native Streamable HTTP manifest
+├── glama.json                               # Glama MCP directory ownership manifest
 ├── SECURITY.md                              # Security architecture & disclosure policy
 ├── wrangler.toml                            # Cloudflare Workers AI + SQLite DO + Observability config
 ├── package.json

@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   evals:
-    name: 36-Test Live Adversarial & MCP Conformance Suite
+    name: 38-Test Live Adversarial & MCP Conformance Suite
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -35,7 +35,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run 36-test adversarial & MCP eval suite
+      - name: Run 38-test adversarial & MCP eval suite
         env:
           NEUBLINK_API_URL: ${{ inputs.api_url || 'https://api.neublink.com' }}
           EVAL_OUTPUT_PATH: eval-scorecard.json

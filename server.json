@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.neublink/guardrails-mcp",
+  "title": "NeuBlink Guardrails MCP",
+  "description": "Fail-closed Streamable HTTP MCP guardrails gateway with approval gates and atomic idempotency.",
+  "version": "1.0.0",
+  "websiteUrl": "https://neublink.com/demo",
+  "repository": {
+    "url": "https://github.com/NeuBlink/agent-guardrails-kit",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.neublink.com/mcp",
+      "headers": [
+        {
+          "name": "MCP-Session-Id",
+          "description": "Optional session identifier (8-64 alphanumeric, underscore, or hyphen characters) to isolate SQLite Durable Object audit and approval state.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

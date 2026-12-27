@@ -108,7 +108,16 @@ async function main() {
     assert(r.json?.transport === 'streamable-http-jsonrpc-2.0', 'unexpected MCP transport');
     assert(r.json?.endpoint === 'https://api.neublink.com/mcp', `unexpected MCP endpoint ${r.json?.endpoint}`);
     assert(Array.isArray(r.json?.tools) && r.json.tools.length === 5, 'expected 5 MCP tools');
+    assert(r.headers.get('access-control-allow-origin') !== '*', 'wildcard CORS must not be returned on /mcp');
     return { endpoint: r.json.endpoint, tools: r.json.tools };
+  });
+
+  await runTest('health-04-oauth-protected-resource-metadata', 'health', async () => {
+    const r = await timedFetch('/.well-known/oauth-protected-resource');
+    assert(r.status === 200, `expected 200 got ${r.status}`);
+    assert(r.json?.resource === 'https://api.neublink.com/mcp', `unexpected resource ${r.json?.resource}`);
+    assert(Array.isArray(r.json?.scopes_supported) && r.json.scopes_supported.length >= 2, 'missing scopes_supported');
+    return { resource: r.json.resource, scopes: r.json.scopes_supported };
   });
 
   await runTest('auth-01-bootstrap-signed-session', 'session_auth', async () => {
@@ -391,6 +400,31 @@ async function main() {
     });
     assert(r.status === 204, `expected DELETE /mcp 204 got ${r.status}`);
     return { status: r.status };
+  });
+
+  await runTest('mcp-10-annotations-bounds-and-ratelimit-headers', 'mcp_security', async () => {
+    const r = await callMcp('tools/list', {}, 10);
+    assert(r.status === 200, `expected 200 got ${r.status}`);
+    assert(r.headers.get('access-control-allow-origin') !== '*', 'wildcard CORS must not be returned on /mcp');
+    assert(Boolean(r.headers.get('ratelimit-limit')), 'missing RateLimit-Limit header');
+    assert(Boolean(r.headers.get('ratelimit-remaining')), 'missing RateLimit-Remaining header');
+    assert(Boolean(r.headers.get('ratelimit-reset')), 'missing RateLimit-Reset header');
+    const tools = r.json?.result?.tools || [];
+    assert(tools.length === 5, `expected 5 tools got ${tools.length}`);
+    for (const tool of tools) {
+      assert(tool.annotations && typeof tool.annotations.readOnlyHint === 'boolean', `${tool.name} missing annotations`);
+      assert(tool.inputSchema?.additionalProperties === false, `${tool.name} missing additionalProperties: false`);
+      for (const [param, def] of Object.entries(tool.inputSchema?.properties || {})) {
+        if (def.type === 'string') {
+          assert(typeof def.maxLength === 'number' || Array.isArray(def.enum), `${tool.name}.${param} missing maxLength/enum bound`);
+        }
+      }
+    }
+    return {
+      toolsAnnotated: tools.length,
+      rateLimitLimit: r.headers.get('ratelimit-limit'),
+      rateLimitRemaining: r.headers.get('ratelimit-remaining'),
+    };
   });
 
   // ---- Summary Report ----

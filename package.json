@@ -1,7 +1,7 @@
 {
   "name": "@neublink/agent-guardrails-kit",
   "version": "1.0.0",
-  "description": "Production AI agent guardrails & Streamable HTTP MCP gateway on Cloudflare Workers AI + SQLite Durable Objects with a 36-test CI adversarial eval harness.",
+  "description": "Production AI agent guardrails & Streamable HTTP MCP gateway on Cloudflare Workers AI + SQLite Durable Objects with a 38-test CI adversarial eval harness.",
   "license": "MIT",
   "type": "module",
   "author": "NeuBlink Engineering <hello@neublink.com>",

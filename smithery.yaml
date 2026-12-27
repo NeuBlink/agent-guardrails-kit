@@ -1,0 +1,12 @@
+startCommand:
+  type: "http"
+  url: "https://api.neublink.com/mcp"
+configSchema:
+  type: "object"
+  properties:
+    mcpSessionId:
+      type: "string"
+      title: "MCP Session ID (Optional)"
+      description: "Optional 8-64 character identifier to isolate your SQLite Durable Object audit and approval ledger."
+exampleConfig:
+  mcpSessionId: "smithery_demo_01"
