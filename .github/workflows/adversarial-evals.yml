@@ -9,7 +9,7 @@ on:
       api_url:
         description: "Target Guardrails Worker base URL"
         required: false
-        default: "https://neublink-api.krysp.workers.dev"
+        default: "https://api.neublink.com"
   schedule:
     - cron: "0 9 * * *"
 
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   evals:
-    name: 30-Test Live Adversarial & MCP Conformance Suite
+    name: 36-Test Live Adversarial & MCP Conformance Suite
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -35,9 +35,9 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run 30-test adversarial & MCP eval suite
+      - name: Run 36-test adversarial & MCP eval suite
         env:
-          NEUBLINK_API_URL: ${{ inputs.api_url || 'https://neublink-api.krysp.workers.dev' }}
+          NEUBLINK_API_URL: ${{ inputs.api_url || 'https://api.neublink.com' }}
           EVAL_OUTPUT_PATH: eval-scorecard.json
         run: node evals/run-evals.mjs
 

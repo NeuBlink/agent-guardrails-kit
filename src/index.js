@@ -109,9 +109,9 @@ export default {
       const cors = resolveCorsOrigin(request, env);
       const corsHeaders = {
         ...(cors.headerValue ? { 'Access-Control-Allow-Origin': cors.headerValue } : {}),
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Idempotency-Key, X-Session-ID, MCP-Session-Id',
-        'Access-Control-Expose-Headers': 'X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms, X-Idempotency-Key',
+        'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Idempotency-Key, X-Session-ID, X-Session-Token, MCP-Session-Id',
+        'Access-Control-Expose-Headers': 'X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms, X-Idempotency-Key, X-Session-Token',
         Vary: 'Origin',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
@@ -132,20 +132,22 @@ export default {
       let response;
       if (url.pathname.startsWith('/api/guardrails/')) {
         response = await handleGuardrailsRoute(request, env, ctx, corsHeaders, requestId, rateLimiter);
-      } else if (url.pathname === '/api/health' && request.method === 'GET') {
+      } else if (url.pathname === '/api/health' && (request.method === 'GET' || request.method === 'HEAD')) {
         const workersAI = Boolean(env.AI);
         const durableObjectLedger = Boolean(env.GUARDRAILS_LEDGER);
         const healthy = workersAI && durableObjectLedger;
         response = new Response(
-          JSON.stringify({
-            status: healthy ? 'healthy' : 'degraded',
-            capabilities: {
-              workersAI,
-              durableObjectLedger,
-              mcpEndpoint: '/mcp',
-            },
-            timestamp: new Date().toISOString(),
-          }),
+          request.method === 'HEAD'
+            ? null
+            : JSON.stringify({
+                status: healthy ? 'healthy' : 'degraded',
+                capabilities: {
+                  workersAI,
+                  durableObjectLedger,
+                  mcpEndpoint: '/mcp',
+                },
+                timestamp: new Date().toISOString(),
+              }),
           {
             status: healthy ? 200 : 503,
             headers: { 'Content-Type': 'application/json', ...corsHeaders },

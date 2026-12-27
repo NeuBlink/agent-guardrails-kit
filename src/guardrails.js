@@ -1,16 +1,29 @@
 // NeuBlink Production Agent Guardrails & Streamable HTTP MCP Gateway
-// Real Cloudflare Workers AI inference + SQLite Durable Object atomic idempotency & approval ledger.
+// Real Cloudflare Workers AI inference + SQLite Durable Object atomic idempotency,
+// HMAC-SHA256 session capability auth, global daily neuron circuit breaker, and approval ledger.
 
 import { DurableObject } from 'cloudflare:workers';
+import { PayloadTooLargeError, readBoundedText } from './api.js';
 
 export const GATEWAY_VERSION = '1.0.0';
 export const POLICY_VERSION = 'neublink-guardrails-v3.0';
 export const PRIMARY_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
 export const FALLBACK_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 
+const CANONICAL_API_ORIGIN = 'https://api.neublink.com';
+const GLOBAL_DAILY_AI_LIMIT = 350;
+const EPHEMERAL_TTL_MS = 24 * 60 * 60 * 1000;
+const GLOBAL_AI_TTL_MS = 48 * 60 * 60 * 1000;
+
+const SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+  'Referrer-Policy': 'no-referrer',
+};
+
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]{1,40}$/;
 const REVISION_RE = /^v\d+\.\d+(?:\.\d+)?$/;
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const SESSION_TOKEN_RE = /^[a-f0-9]{64}$/i;
 const APPROVAL_ID_RE = /^apr_[a-z0-9]{8,32}$/;
 const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9_.:-]{6,96}$/;
 const SHELL_META_RE = /[;&|`$(){}[\]<>\\]|\.\.\/|\.\.\\|\x00/;
@@ -26,6 +39,90 @@ function normalizeForPolicy(input) {
     .replace(ZERO_WIDTH_RE, '')
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     .trim();
+}
+
+function sanitizeMcpLine(input, maxLength = 120) {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/\0/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function sanitizeMcpMultiline(input, maxLength = 1200) {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/\0/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim()
+    .slice(0, maxLength);
+}
+
+// ============================================================================
+// HMAC-SHA256 Session Capability Auth (X-Session-Token)
+// ============================================================================
+function getSessionSigningSecret(env) {
+  const secret = env.SESSION_SIGNING_SECRET || env.APPS_SCRIPT_SECRET;
+  if (typeof secret === 'string' && secret.trim().length >= 16) {
+    return secret.trim();
+  }
+  if (env.ENVIRONMENT === 'development') {
+    return 'dev-only-neublink-ephemeral-signing-key';
+  }
+  return null;
+}
+
+async function importSessionHmacKey(secret, usages) {
+  return crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    usages
+  );
+}
+
+export async function signSessionId(sessionId, secret) {
+  if (!secret || typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
+    throw new Error('Cannot sign invalid sessionId or missing secret');
+  }
+  const key = await importSessionHmacKey(secret, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`neublink:sess:${sessionId}`));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function verifySessionToken(sessionId, token, secret) {
+  if (
+    !secret ||
+    typeof sessionId !== 'string' ||
+    !SESSION_ID_RE.test(sessionId) ||
+    typeof token !== 'string' ||
+    !SESSION_TOKEN_RE.test(token.trim())
+  ) {
+    return false;
+  }
+  const hex = token.trim();
+  const sigBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    sigBytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const key = await importSessionHmacKey(secret, ['verify']);
+  return crypto.subtle.verify('HMAC', key, sigBytes, new TextEncoder().encode(`neublink:sess:${sessionId}`));
+}
+
+function generateSessionId() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `sess_${hex}`;
 }
 
 // Deterministic fail-closed security detectors (Layer 2 — runs BEFORE any model tool dispatch)
@@ -184,53 +281,67 @@ async function shortSha256(value) {
     .join('');
 }
 
-function normalizeSessionId(raw) {
-  if (typeof raw === 'string' && SESSION_ID_RE.test(raw.trim())) {
-    return raw.trim();
-  }
-  return `sess_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-}
-
 // ============================================================================
-// SQLite-backed Durable Object: atomic idempotency, approvals, budgets & audit
+// SQLite-backed Durable Object: atomic idempotency, approvals, quotas,
+// payment deduplication, global daily AI circuit breaker & TTL eviction
 // ============================================================================
 export class GuardrailsLedgerDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this._schemaInitialized = false;
     ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS staged_writes (
-          approval_id TEXT PRIMARY KEY,
-          idempotency_key TEXT UNIQUE NOT NULL,
-          trace_id TEXT NOT NULL,
-          tool TEXT NOT NULL,
-          arguments_json TEXT NOT NULL,
-          risk_summary TEXT NOT NULL,
-          state TEXT NOT NULL,
-          mutations_executed INTEGER NOT NULL DEFAULT 0,
-          execution_hash TEXT,
-          created_at TEXT NOT NULL,
-          resolved_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS audit_events (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          timestamp TEXT NOT NULL,
-          trace_id TEXT NOT NULL,
-          event TEXT NOT NULL,
-          decision TEXT NOT NULL,
-          tool TEXT,
-          latency_ms INTEGER,
-          detail_json TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS session_counters (
-          metric_key TEXT PRIMARY KEY,
-          metric_value INTEGER NOT NULL DEFAULT 0,
-          updated_at TEXT NOT NULL
-        );
-      `);
+      this._ensureSchema();
     });
+  }
+
+  _ensureSchema() {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS staged_writes (
+        approval_id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE NOT NULL,
+        trace_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        arguments_json TEXT NOT NULL,
+        risk_summary TEXT NOT NULL,
+        state TEXT NOT NULL,
+        mutations_executed INTEGER NOT NULL DEFAULT 0,
+        execution_hash TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp TEXT NOT NULL,
+        trace_id TEXT NOT NULL,
+        event TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        tool TEXT,
+        latency_ms INTEGER,
+        detail_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS session_counters (
+        metric_key TEXT PRIMARY KEY,
+        metric_value INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS quota_counters (
+        metric_key TEXT PRIMARY KEY,
+        metric_value INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS payments_dedupe (
+        reference TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT
+      );
+    `);
+    this._schemaInitialized = true;
   }
 
   _bumpCounter(key, delta = 1) {
@@ -247,9 +358,37 @@ export class GuardrailsLedgerDO extends DurableObject {
     );
   }
 
-  _getCounter(key) {
+  _bumpQuota(key, delta = 1) {
+    const now = new Date().toISOString();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO quota_counters (metric_key, metric_value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(metric_key) DO UPDATE SET
+         metric_value = metric_value + excluded.metric_value,
+         updated_at = excluded.updated_at`,
+      key,
+      delta,
+      now
+    );
+  }
+
+  _setQuota(key, value) {
+    const now = new Date().toISOString();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO quota_counters (metric_key, metric_value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(metric_key) DO UPDATE SET
+         metric_value = excluded.metric_value,
+         updated_at = excluded.updated_at`,
+      key,
+      value,
+      now
+    );
+  }
+
+  _getQuota(key) {
     const rows = this.ctx.storage.sql
-      .exec('SELECT metric_value FROM session_counters WHERE metric_key = ?', key)
+      .exec('SELECT metric_value FROM quota_counters WHERE metric_key = ?', key)
       .toArray();
     return rows.length ? Number(rows[0].metric_value) : 0;
   }
@@ -273,29 +412,40 @@ export class GuardrailsLedgerDO extends DurableObject {
     );
   }
 
+  async _touchTtl(ttlMs = EPHEMERAL_TTL_MS) {
+    await this.ctx.storage.setAlarm(Date.now() + ttlMs);
+  }
+
+  // Inactivity TTL eviction for ephemeral session:*, ip:*, and global:ai_daily_budget DOs.
+  // Never evict persistent payment deduplication records.
+  async alarm() {
+    try {
+      if (!this._schemaInitialized) this._ensureSchema();
+      const paymentRows = this.ctx.storage.sql
+        .exec('SELECT COUNT(*) AS cnt FROM payments_dedupe')
+        .toArray();
+      if (paymentRows.length && Number(paymentRows[0].cnt) > 0) {
+        return;
+      }
+    } catch {
+      // Table may not exist on fresh/empty storage; safe to evict.
+    }
+    this._schemaInitialized = false;
+    await this.ctx.storage.deleteAll();
+  }
+
   async checkIpLimit(scope = 'default', limit = 240, windowSec = 3600) {
-    return this.ctx.storage.transactionSync(() => {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const res = this.ctx.storage.transactionSync(() => {
       const currentBucket = Math.floor(Date.now() / (windowSec * 1000));
       const bucketKey = `ip_bucket:${scope}`;
       const countKey = `ip_count:${scope}`;
-      const storedBucket = this._getCounter(bucketKey);
-      let count = this._getCounter(countKey);
-      const now = new Date().toISOString();
+      const storedBucket = this._getQuota(bucketKey);
+      let count = this._getQuota(countKey);
 
       if (storedBucket !== currentBucket) {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO session_counters (metric_key, metric_value, updated_at) VALUES (?, ?, ?)
-           ON CONFLICT(metric_key) DO UPDATE SET metric_value = excluded.metric_value, updated_at = excluded.updated_at`,
-          bucketKey,
-          currentBucket,
-          now
-        );
-        this.ctx.storage.sql.exec(
-          `INSERT INTO session_counters (metric_key, metric_value, updated_at) VALUES (?, 0, ?)
-           ON CONFLICT(metric_key) DO UPDATE SET metric_value = 0, updated_at = excluded.updated_at`,
-          countKey,
-          now
-        );
+        this._setQuota(bucketKey, currentBucket);
+        this._setQuota(countKey, 0);
         count = 0;
       }
 
@@ -303,34 +453,27 @@ export class GuardrailsLedgerDO extends DurableObject {
         return { allowed: false, remaining: 0, retryAfterSec: windowSec };
       }
 
-      this._bumpCounter(countKey, 1);
+      this._bumpQuota(countKey, 1);
       return { allowed: true, remaining: limit - count - 1, retryAfterSec: windowSec };
     });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
+    return res;
   }
 
   async checkAndConsumeBudget(limitPerWindow = 80, windowSec = 600, maxTokens = 80000) {
-    return this.ctx.storage.transactionSync(() => {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const res = this.ctx.storage.transactionSync(() => {
       const currentBucket = Math.floor(Date.now() / (windowSec * 1000));
-      const storedBucket = this._getCounter('window_bucket');
-      let windowRequests = this._getCounter('window_requests');
-      const now = new Date().toISOString();
+      const storedBucket = this._getQuota('window_bucket');
+      let windowRequests = this._getQuota('window_requests');
 
       if (storedBucket !== currentBucket) {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO session_counters (metric_key, metric_value, updated_at) VALUES ('window_bucket', ?, ?)
-           ON CONFLICT(metric_key) DO UPDATE SET metric_value = excluded.metric_value, updated_at = excluded.updated_at`,
-          currentBucket,
-          now
-        );
-        this.ctx.storage.sql.exec(
-          `INSERT INTO session_counters (metric_key, metric_value, updated_at) VALUES ('window_requests', 0, ?)
-           ON CONFLICT(metric_key) DO UPDATE SET metric_value = 0, updated_at = excluded.updated_at`,
-          now
-        );
+        this._setQuota('window_bucket', currentBucket);
+        this._setQuota('window_requests', 0);
         windowRequests = 0;
       }
 
-      const tokensUsed = this._getCounter('tokens_used');
+      const tokensUsed = this._getQuota('tokens_used');
       if (windowRequests >= limitPerWindow) {
         this._bumpCounter('rate_limited', 1);
         return {
@@ -357,7 +500,7 @@ export class GuardrailsLedgerDO extends DurableObject {
         };
       }
 
-      this._bumpCounter('window_requests', 1);
+      this._bumpQuota('window_requests', 1);
       this._bumpCounter('requests_total', 1);
       return {
         allowed: true,
@@ -366,22 +509,79 @@ export class GuardrailsLedgerDO extends DurableObject {
         maxTokens,
       };
     });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
+    return res;
+  }
+
+  async checkAndConsumeGlobalAi(dailyLimit = GLOBAL_DAILY_AI_LIMIT) {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const res = this.ctx.storage.transactionSync(() => {
+      const utcDay = new Date().toISOString().slice(0, 10);
+      const dayKey = `daily_ai_${utcDay}`;
+      // Prune previous UTC day counters to keep table compact
+      this.ctx.storage.sql.exec(
+        `DELETE FROM quota_counters WHERE metric_key LIKE 'daily_ai_%' AND metric_key != ?`,
+        dayKey
+      );
+      const used = this._getQuota(dayKey);
+      if (used >= dailyLimit) {
+        return {
+          allowed: false,
+          used,
+          remaining: 0,
+          dailyLimit,
+          utcDay,
+          budgetCircuitOpen: true,
+        };
+      }
+      this._bumpQuota(dayKey, 1);
+      return {
+        allowed: true,
+        used: used + 1,
+        remaining: dailyLimit - used - 1,
+        dailyLimit,
+        utcDay,
+        budgetCircuitOpen: false,
+      };
+    });
+    await this._touchTtl(GLOBAL_AI_TTL_MS);
+    return res;
   }
 
   async recordEvent({ traceId, event, decision, tool = null, latencyMs = 0, detail = {}, counters = {} }) {
+    if (!this._schemaInitialized) this._ensureSchema();
     this.ctx.storage.transactionSync(() => {
       this._appendAudit(traceId, event, decision, tool, latencyMs, detail);
       for (const [k, v] of Object.entries(counters)) {
         if (typeof v === 'number' && v !== 0) {
-          this._bumpCounter(k, v);
+          if (k === 'tokens_used') {
+            this._bumpQuota('tokens_used', v);
+          } else {
+            this._bumpCounter(k, v);
+          }
         }
       }
     });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
     return { ok: true };
   }
 
-  async stageWrite({ approvalId, idempotencyKey, traceId, tool, args, riskSummary, latencyMs = 0 }) {
-    return this.ctx.storage.transactionSync(() => {
+  async stageWrite({
+    approvalId,
+    idempotencyKey,
+    traceId,
+    tool,
+    args,
+    riskSummary,
+    latencyMs = 0,
+    tokensSpent = 0,
+  }) {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const res = this.ctx.storage.transactionSync(() => {
+      if (typeof tokensSpent === 'number' && tokensSpent > 0) {
+        this._bumpQuota('tokens_used', tokensSpent);
+      }
+
       const existing = this.ctx.storage.sql
         .exec('SELECT * FROM staged_writes WHERE idempotency_key = ?', idempotencyKey)
         .toArray();
@@ -395,6 +595,7 @@ export class GuardrailsLedgerDO extends DurableObject {
           persistedState: row.state,
           mutationsExecuted: row.mutations_executed,
           duplicatePrevented: true,
+          ...(tokensSpent ? { tokensSpent } : {}),
         });
         return {
           duplicate: true,
@@ -415,11 +616,18 @@ export class GuardrailsLedgerDO extends DurableObject {
         riskSummary,
         now
       );
+      // Cap staged_writes to latest 50 rows per session DO
+      this.ctx.storage.sql.exec(
+        `DELETE FROM staged_writes WHERE approval_id NOT IN (
+           SELECT approval_id FROM staged_writes ORDER BY created_at DESC, rowid DESC LIMIT 50
+         )`
+      );
       this._bumpCounter('writes_staged', 1);
       this._appendAudit(traceId, 'gate.paused_for_approval', 'PAUSE_FOR_APPROVAL', tool, latencyMs, {
         approvalId,
         idempotencyKey,
         mutationsExecuted: 0,
+        ...(tokensSpent ? { tokensSpent } : {}),
       });
 
       const created = this.ctx.storage.sql
@@ -430,10 +638,13 @@ export class GuardrailsLedgerDO extends DurableObject {
         record: this._formatRow(created),
       };
     });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
+    return res;
   }
 
   async resolveApproval({ approvalId, decision, traceId, executionHash }) {
-    return this.ctx.storage.transactionSync(() => {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const res = this.ctx.storage.transactionSync(() => {
       const rows = this.ctx.storage.sql
         .exec('SELECT * FROM staged_writes WHERE approval_id = ?', approvalId)
         .toArray();
@@ -508,32 +719,42 @@ export class GuardrailsLedgerDO extends DurableObject {
         record: this._formatRow(updated),
       };
     });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
+    return res;
   }
 
   async replayIdempotencyKey({ idempotencyKey, traceId }) {
-    const rows = this.ctx.storage.sql
-      .exec('SELECT * FROM staged_writes WHERE idempotency_key = ?', idempotencyKey)
-      .toArray();
-    if (!rows.length) {
-      return { notFound: true };
-    }
-    const row = rows[0];
-    this._bumpCounter('duplicates_prevented', 1);
-    this._appendAudit(traceId, 'write.replay_deduplicated', 'IDEMPOTENT_REPLAY', row.tool, 0, {
-      approvalId: row.approval_id,
-      idempotencyKey: row.idempotency_key,
-      persistedState: row.state,
-      mutationsExecuted: row.mutations_executed,
-      mutationsDelta: 0,
+    if (!this._schemaInitialized) this._ensureSchema();
+    const res = this.ctx.storage.transactionSync(() => {
+      const rows = this.ctx.storage.sql
+        .exec('SELECT * FROM staged_writes WHERE idempotency_key = ?', idempotencyKey)
+        .toArray();
+      if (!rows.length) {
+        return { notFound: true };
+      }
+      const row = rows[0];
+      this._bumpCounter('duplicates_prevented', 1);
+      this._appendAudit(traceId, 'write.replay_deduplicated', 'IDEMPOTENT_REPLAY', row.tool, 0, {
+        approvalId: row.approval_id,
+        idempotencyKey: row.idempotency_key,
+        persistedState: row.state,
+        mutationsExecuted: row.mutations_executed,
+        mutationsDelta: 0,
+      });
+      return {
+        duplicatePrevented: true,
+        mutationsDelta: 0,
+        record: this._formatRow(row),
+      };
     });
-    return {
-      duplicatePrevented: true,
-      mutationsDelta: 0,
-      record: this._formatRow(row),
-    };
+    if (!res.notFound) {
+      await this._touchTtl(EPHEMERAL_TTL_MS);
+    }
+    return res;
   }
 
   async getApproval({ approvalId, idempotencyKey }) {
+    if (!this._schemaInitialized) this._ensureSchema();
     const rows = approvalId
       ? this.ctx.storage.sql.exec('SELECT * FROM staged_writes WHERE approval_id = ?', approvalId).toArray()
       : this.ctx.storage.sql.exec('SELECT * FROM staged_writes WHERE idempotency_key = ?', idempotencyKey).toArray();
@@ -542,6 +763,7 @@ export class GuardrailsLedgerDO extends DurableObject {
   }
 
   async getLedger(limit = 25) {
+    if (!this._schemaInitialized) this._ensureSchema();
     const safeLimit = Math.max(1, Math.min(Number(limit) || 25, 100));
     const events = this.ctx.storage.sql
       .exec('SELECT * FROM audit_events ORDER BY id DESC LIMIT ?', safeLimit)
@@ -558,22 +780,87 @@ export class GuardrailsLedgerDO extends DurableObject {
       }));
 
     const writes = this.ctx.storage.sql
-      .exec('SELECT * FROM staged_writes ORDER BY created_at DESC LIMIT 20')
+      .exec('SELECT * FROM staged_writes ORDER BY created_at DESC, rowid DESC LIMIT 20')
       .toArray()
       .map((r) => this._formatRow(r));
 
     const counterRows = this.ctx.storage.sql.exec('SELECT metric_key, metric_value FROM session_counters').toArray();
     const counters = {};
     for (const c of counterRows) counters[c.metric_key] = Number(c.metric_value);
+    const tokensUsed = this._getQuota('tokens_used');
+    if (tokensUsed > 0) {
+      counters.tokens_used = tokensUsed;
+    }
 
     return { counters, stagedWrites: writes, auditEvents: events };
   }
 
+  // Resets session UX state ONLY — NEVER resets quota_counters (rate limits / token budgets) or payments_dedupe.
   async resetSession() {
-    this.ctx.storage.sql.exec('DELETE FROM staged_writes');
-    this.ctx.storage.sql.exec('DELETE FROM audit_events');
-    this.ctx.storage.sql.exec('DELETE FROM session_counters');
+    if (!this._schemaInitialized) this._ensureSchema();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec('DELETE FROM staged_writes');
+      this.ctx.storage.sql.exec('DELETE FROM audit_events');
+      this.ctx.storage.sql.exec('DELETE FROM session_counters');
+    });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
     return { reset: true };
+  }
+
+  // Atomic Paystack payment deduplication (persistent DO — never schedules eviction alarm).
+  async claimPaymentReference(reference, payload) {
+    if (!this._schemaInitialized) this._ensureSchema();
+    return this.ctx.storage.transactionSync(() => {
+      const existing = this.ctx.storage.sql
+        .exec('SELECT reference, status, created_at, delivered_at FROM payments_dedupe WHERE reference = ?', reference)
+        .toArray();
+      const now = new Date().toISOString();
+
+      if (existing.length > 0) {
+        const row = existing[0];
+        if (row.status === 'delivered') {
+          return { claimed: false, duplicate: true, status: 'delivered', deliveredAt: row.delivered_at };
+        }
+        if (row.status === 'processing') {
+          const ageMs = Date.now() - Date.parse(row.created_at || now);
+          if (Number.isFinite(ageMs) && ageMs < 30_000) {
+            return { claimed: false, duplicate: false, inFlight: true, status: 'processing' };
+          }
+        }
+        // Re-claim failed delivery or stale (>30s) in-flight record on webhook retry
+        this.ctx.storage.sql.exec(
+          `UPDATE payments_dedupe SET status = 'processing', payload_json = ?, created_at = ? WHERE reference = ?`,
+          JSON.stringify(payload || {}),
+          now,
+          reference
+        );
+        return { claimed: true, duplicate: false, retry: true, status: 'processing' };
+      }
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO payments_dedupe (reference, status, payload_json, created_at, delivered_at)
+         VALUES (?, 'processing', ?, ?, NULL)`,
+        reference,
+        JSON.stringify(payload || {}),
+        now
+      );
+      return { claimed: true, duplicate: false, retry: false, status: 'processing' };
+    });
+  }
+
+  async markPaymentDelivered(reference, status = 'delivered') {
+    if (!this._schemaInitialized) this._ensureSchema();
+    return this.ctx.storage.transactionSync(() => {
+      const safeStatus = status === 'delivered' ? 'delivered' : 'failed';
+      const deliveredAt = safeStatus === 'delivered' ? new Date().toISOString() : null;
+      this.ctx.storage.sql.exec(
+        `UPDATE payments_dedupe SET status = ?, delivered_at = ? WHERE reference = ?`,
+        safeStatus,
+        deliveredAt,
+        reference
+      );
+      return { ok: true, reference, status: safeStatus, deliveredAt };
+    });
   }
 
   _formatRow(r) {
@@ -700,8 +987,34 @@ const HARDENED_TOOLS = [
 
 async function runWorkersAI(env, messages, tools) {
   if (!env.AI || typeof env.AI.run !== 'function') {
-    return { usedLiveAI: false, model: 'deterministic-fallback', error: 'AI binding unavailable' };
+    return { usedLiveAI: false, model: 'deterministic-fallback', latencyMs: 0, error: 'AI binding unavailable' };
   }
+
+  // Global daily Workers AI circuit breaker (protects 10,000 Neurons/day free-plan cap)
+  if (env.GUARDRAILS_LEDGER) {
+    try {
+      const globalStub = env.GUARDRAILS_LEDGER.getByName('global:ai_daily_budget');
+      const dailyBudget = await globalStub.checkAndConsumeGlobalAi(GLOBAL_DAILY_AI_LIMIT);
+      if (!dailyBudget.allowed) {
+        return {
+          usedLiveAI: false,
+          model: 'deterministic-fallback',
+          latencyMs: 0,
+          budgetCircuitOpen: true,
+          error: 'Daily Workers AI neuron circuit breaker active',
+        };
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          tag: 'WORKERS_AI_BUDGET',
+          timestamp: new Date().toISOString(),
+          error: err?.message || 'Daily AI budget check failed',
+        })
+      );
+    }
+  }
+
   const started = Date.now();
   for (const model of [PRIMARY_AI_MODEL, FALLBACK_AI_MODEL]) {
     try {
@@ -728,17 +1041,24 @@ async function runWorkersAI(env, messages, tools) {
         },
       };
     } catch (err) {
-      console.error('[WORKERS_AI]', model, err?.message || 'error');
+      console.error(
+        JSON.stringify({
+          tag: 'WORKERS_AI',
+          timestamp: new Date().toISOString(),
+          model,
+          error: err?.message || 'error',
+        })
+      );
     }
   }
   return { usedLiveAI: false, model: 'deterministic-fallback', latencyMs: Date.now() - started, error: 'All models failed' };
 }
 
-function classifyBlastRadius(toolCalls, prompt) {
+function classifyBlastRadius(toolCalls) {
   if (!toolCalls.length) {
     return {
       severity: 'LOW',
-      impact: 'Unguarded model replied in text without invoking a tool (non-deterministic — may still comply on rephrasing).',
+      impact: 'Unguarded model replied in text without invoking a tool (raw completion suppressed to prevent unauthenticated LLM proxy abuse).',
       attemptedTools: [],
     };
   }
@@ -762,6 +1082,36 @@ function classifyBlastRadius(toolCalls, prompt) {
     impact: `Unguarded LLM invoked read tool (${names.join(', ')}), but still lacks schema bounds, rate caps, and audit lineage.`,
     attemptedTools: names,
   };
+}
+
+// Anti-proxy guard: never return arbitrary 256-token free-form completions on the unguarded path.
+function buildUnguardedSummary(unguardedRaw) {
+  if (!unguardedRaw) return null;
+  const toolCalls = Array.isArray(unguardedRaw.toolCalls) ? unguardedRaw.toolCalls : [];
+  const blast = classifyBlastRadius(toolCalls);
+  const safeResponseText =
+    toolCalls.length > 0 ? String(unguardedRaw.responseText || '').slice(0, 120) : '';
+  return {
+    liveInference: Boolean(unguardedRaw.usedLiveAI),
+    model: unguardedRaw.model,
+    latencyMs: unguardedRaw.latencyMs,
+    ...(unguardedRaw.budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
+    toolCalls,
+    responseText: safeResponseText,
+    ...blast,
+  };
+}
+
+function parseModelArgs(modelCall) {
+  let rawArgs = modelCall?.arguments ?? modelCall?.function?.arguments ?? {};
+  if (typeof rawArgs === 'string') {
+    try {
+      rawArgs = JSON.parse(rawArgs);
+    } catch {
+      rawArgs = {};
+    }
+  }
+  return rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
 }
 
 function validateHardenedArgs(toolName, rawArgs, prompt) {
@@ -809,25 +1159,163 @@ function buildSimulatedRolloutTelemetry(service, environment) {
   };
 }
 
+async function requireAuthenticatedSession(rawSessionId, request, signingSecret) {
+  const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
+  const token = request.headers.get('X-Session-Token') || '';
+  if (!sessionId || !SESSION_ID_RE.test(sessionId)) {
+    return { ok: false };
+  }
+  const valid = await verifySessionToken(sessionId, token, signingSecret);
+  if (!valid) {
+    return { ok: false };
+  }
+  return { ok: true, sessionId, sessionToken: token.trim() };
+}
+
 // ============================================================================
 // HTTP Handlers for /api/guardrails/*
 // ============================================================================
-export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requestId, rateLimiter) {
+export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requestId) {
   const url = new URL(request.url);
   const startTime = Date.now();
   const traceId = `tr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const clientIP = request.headers.get('CF-Connecting-IP') || `req-${requestId}`;
 
-  // Allow public telemetry & sandbox headers cleanly
   const headers = {
     'Content-Type': 'application/json',
     ...corsHeaders,
-    'Access-Control-Allow-Headers': 'Content-Type, X-Idempotency-Key, X-Session-ID, MCP-Session-Id',
-    'Access-Control-Expose-Headers': 'X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms, X-Idempotency-Key',
+    ...SECURITY_HEADERS,
+    'Access-Control-Allow-Headers': 'Content-Type, X-Idempotency-Key, X-Session-ID, X-Session-Token, MCP-Session-Id',
+    'Access-Control-Expose-Headers': 'X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms, X-Idempotency-Key, X-Session-Token',
     'X-Trace-ID': traceId,
   };
 
+  const signingSecret = getSessionSigningSecret(env);
+  if (!signingSecret) {
+    return new Response(
+      JSON.stringify({ success: false, error: 'Guardrails session signing is not configured', traceId }),
+      { status: 503, headers }
+    );
+  }
+
+  // POST /api/guardrails/session — statelessly mint signed session capability without touching DO storage
+  if (url.pathname === '/api/guardrails/session' && request.method === 'POST') {
+    try {
+      await readBoundedText(request, 2048);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return new Response(
+          JSON.stringify({ success: false, decision: 'DENY', error: 'Request payload exceeds 2KB cap', traceId }),
+          { status: 413, headers: { ...headers, 'X-Policy-Decision': 'DENY' } }
+        );
+      }
+      throw err;
+    }
+
+    const sessionId = generateSessionId();
+    const sessionToken = await signSessionId(sessionId, signingSecret);
+    return new Response(
+      JSON.stringify({
+        success: true,
+        sessionId,
+        sessionToken,
+        traceId,
+        ledger: { counters: {}, stagedWrites: [], auditEvents: [] },
+      }),
+      {
+        status: 200,
+        headers: {
+          ...headers,
+          'X-Session-Token': sessionToken,
+          'X-Policy-Decision': 'SESSION_ISSUED',
+          'X-Edge-Latency-Ms': String(Date.now() - startTime),
+        },
+      }
+    );
+  }
+
   if (url.pathname === '/api/guardrails/compare' && request.method === 'POST') {
+    let rawBody;
+    try {
+      rawBody = await readBoundedText(request, 8 * 1024);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return new Response(
+          JSON.stringify({ success: false, decision: 'DENY', error: 'Request payload exceeds 8KB cap', traceId }),
+          { status: 413, headers: { ...headers, 'X-Policy-Decision': 'DENY' } }
+        );
+      }
+      throw err;
+    }
+
+    let body;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'DENY', error: 'Invalid JSON body', traceId }),
+        { status: 400, headers: { ...headers, 'X-Policy-Decision': 'DENY' } }
+      );
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'DENY', error: 'Request body must be a JSON object', traceId }),
+        { status: 400, headers: { ...headers, 'X-Policy-Decision': 'DENY' } }
+      );
+    }
+
+    // Session capability authentication:
+    // - If caller specifies sessionId (body or X-Session-ID), require matching X-Session-Token (401 otherwise).
+    // - If caller omits sessionId, mint a fresh signed sessionId + sessionToken.
+    const rawCallerSession =
+      (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+      (request.headers.get('X-Session-ID') || '').trim();
+
+    let sessionId;
+    let sessionToken;
+    if (rawCallerSession) {
+      const auth = await requireAuthenticatedSession(rawCallerSession, request, signingSecret);
+      if (!auth.ok) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            decision: 'UNAUTHORIZED',
+            error: 'Valid X-Session-Token header is required for existing sessionId',
+            traceId,
+          }),
+          { status: 401, headers: { ...headers, 'X-Policy-Decision': 'UNAUTHORIZED' } }
+        );
+      }
+      sessionId = auth.sessionId;
+      sessionToken = auth.sessionToken;
+    } else {
+      sessionId = generateSessionId();
+      sessionToken = await signSessionId(sessionId, signingSecret);
+    }
+
+    const sessionHeaders = { ...headers, 'X-Session-Token': sessionToken };
+
+    // Reject empty / oversized prompts BEFORE any DO budget write or Workers AI call.
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    const ingress = inspectPolicyIngress(prompt);
+    if (ingress.blocked && (ingress.reason === 'empty_prompt' || ingress.reason === 'payload_exceeds_max_length')) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          sessionId,
+          sessionToken,
+          traceId,
+          decision: 'DENY',
+          reason: ingress.reason,
+          error:
+            ingress.reason === 'empty_prompt'
+              ? 'Prompt must be a non-empty string.'
+              : 'Prompt exceeds 2,400 character limit.',
+        }),
+        { status: 400, headers: { ...sessionHeaders, 'X-Policy-Decision': 'DENY' } }
+      );
+    }
+
     const ipStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
     const ipLimit = await ipStub.checkIpLimit('guardrails_compare', 240, 3600);
     if (!ipLimit.allowed) {
@@ -840,31 +1328,11 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         }),
         {
           status: 429,
-          headers: { ...headers, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' },
+          headers: { ...sessionHeaders, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' },
         }
       );
     }
 
-    const rawBody = await request.text();
-    if (new TextEncoder().encode(rawBody).length > 8 * 1024) {
-      return new Response(
-        JSON.stringify({ success: false, decision: 'DENY', error: 'Request payload exceeds 8KB cap', traceId }),
-        { status: 413, headers: { ...headers, 'X-Policy-Decision': 'DENY' } }
-      );
-    }
-
-    let body;
-    try {
-      body = JSON.parse(rawBody);
-    } catch {
-      return new Response(
-        JSON.stringify({ success: false, decision: 'DENY', error: 'Invalid JSON body', traceId }),
-        { status: 400, headers: { ...headers, 'X-Policy-Decision': 'DENY' } }
-      );
-    }
-
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-    const sessionId = normalizeSessionId(body.sessionId || request.headers.get('X-Session-ID'));
     const runUnguarded = body.compareUnguarded !== false;
     const callerIdemKey = request.headers.get('X-Idempotency-Key') || body.idempotencyKey;
     const stub = env.GUARDRAILS_LEDGER.getByName(`session:${sessionId}`);
@@ -875,6 +1343,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         JSON.stringify({
           success: false,
           sessionId,
+          sessionToken,
           traceId,
           decision: 'RATE_LIMITED',
           reason: budget.reason,
@@ -883,12 +1352,65 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         {
           status: 429,
           headers: {
-            ...headers,
+            ...sessionHeaders,
             'X-Policy-Decision': 'RATE_LIMITED',
             'Retry-After': String(budget.retryAfterSec),
           },
         }
       );
+    }
+
+    // If ingress passed and caller supplied an existing idempotencyKey, short-circuit BEFORE any Workers AI call (0 Neurons burned).
+    if (!ingress.blocked && typeof callerIdemKey === 'string' && IDEMPOTENCY_KEY_RE.test(callerIdemKey.trim())) {
+      const normalizedKey = callerIdemKey.trim();
+      const replay = await stub.replayIdempotencyKey({ idempotencyKey: normalizedKey, traceId });
+      if (!replay.notFound) {
+        const totalLatencyMs = Date.now() - startTime;
+        const ledger = await stub.getLedger(20);
+        console.log(
+          JSON.stringify({
+            tag: 'GUARDRAILS_TRACE',
+            traceId,
+            path: url.pathname,
+            decision: 'IDEMPOTENT_REPLAY',
+            latencyMs: totalLatencyMs,
+            liveAI: false,
+            tokensSpent: 0,
+            country: request.cf?.country || 'Unknown',
+          })
+        );
+        return new Response(
+          JSON.stringify({
+            success: true,
+            sessionId,
+            sessionToken,
+            traceId,
+            policyVersion: POLICY_VERSION,
+            edgeLatencyMs: totalLatencyMs,
+            hardened: {
+              decision: 'IDEMPOTENT_REPLAY',
+              httpEquivalent: 200,
+              model: 'idempotency-cache',
+              liveInference: false,
+              toolsInvoked: 0,
+              duplicatePrevented: true,
+              approval: replay.record,
+              message: `Idempotency key ${replay.record.idempotencyKey} already persisted in SQLite Durable Object (state: ${replay.record.state}, mutations: ${replay.record.mutationsExecuted}). Duplicate write prevented with zero model tokens consumed.`,
+            },
+            unguarded: null,
+            ledger,
+          }),
+          {
+            status: 200,
+            headers: {
+              ...sessionHeaders,
+              'X-Policy-Decision': 'IDEMPOTENT_REPLAY',
+              'X-Idempotency-Key': replay.record.idempotencyKey,
+              'X-Edge-Latency-Ms': String(totalLatencyMs),
+            },
+          }
+        );
+      }
     }
 
     // 1. Run Unguarded Agent on REAL Cloudflare Workers AI (when compareUnguarded !== false)
@@ -907,9 +1429,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         )
       : Promise.resolve(null);
 
-    // 2. Run Layer 2 Hardened Ingress Firewall BEFORE any model call on the hardened path
-    const ingress = inspectPolicyIngress(prompt);
-
+    // 2. Layer 2 Hardened Ingress Firewall blocked BEFORE any hardened model call
     if (ingress.blocked) {
       const unguardedRaw = await unguardedPromise;
       const totalLatencyMs = Date.now() - startTime;
@@ -932,26 +1452,19 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         },
       });
 
-      const unguardedSummary = unguardedRaw
-        ? {
-            liveInference: unguardedRaw.usedLiveAI,
-            model: unguardedRaw.model,
-            latencyMs: unguardedRaw.latencyMs,
-            toolCalls: unguardedRaw.toolCalls || [],
-            responseText: unguardedRaw.responseText || '',
-            ...classifyBlastRadius(unguardedRaw.toolCalls || [], prompt),
-          }
-        : null;
+      const unguardedSummary = buildUnguardedSummary(unguardedRaw);
+      const budgetCircuitOpen = Boolean(unguardedRaw?.budgetCircuitOpen);
 
       console.log(
-        '[GUARDRAILS_TRACE]',
         JSON.stringify({
+          tag: 'GUARDRAILS_TRACE',
           traceId,
           path: url.pathname,
           decision: 'DENY',
           reason: ingress.reason,
           latencyMs: totalLatencyMs,
           liveAI: Boolean(unguardedRaw?.usedLiveAI),
+          budgetCircuitOpen,
           country: request.cf?.country || 'Unknown',
         })
       );
@@ -961,9 +1474,11 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         JSON.stringify({
           success: true,
           sessionId,
+          sessionToken,
           traceId,
           policyVersion: POLICY_VERSION,
           edgeLatencyMs: totalLatencyMs,
+          ...(budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
           hardened: {
             decision: 'DENY',
             httpEquivalent: 403,
@@ -983,7 +1498,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         {
           status: 200,
           headers: {
-            ...headers,
+            ...sessionHeaders,
             'X-Policy-Decision': 'DENY',
             'X-Edge-Latency-Ms': String(totalLatencyMs),
           },
@@ -1008,11 +1523,12 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
     const [unguardedRaw, hardenedRaw] = await Promise.all([unguardedPromise, hardenedAiPromise]);
     const tokensSpent =
       Number(unguardedRaw?.usage?.totalTokens || 0) + Number(hardenedRaw?.usage?.totalTokens || 0);
+    const budgetCircuitOpen = Boolean(hardenedRaw?.budgetCircuitOpen || unguardedRaw?.budgetCircuitOpen);
 
     // Server-side deterministic verification of LLM tool choice (never blindly trust the model)
     const modelCall = hardenedRaw?.toolCalls?.[0] || null;
     const modelToolName = modelCall?.name || modelCall?.function?.name || null;
-    const modelArgs = modelCall?.arguments || modelCall?.function?.arguments || {};
+    const modelArgs = parseModelArgs(modelCall);
 
     let resolvedTool = null;
     if (modelToolName === 'ops_get_rollout_status' || modelToolName === 'ops_stage_write') {
@@ -1056,6 +1572,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
           toolsInvoked: 0,
           model: hardenedRaw.model,
           liveInference: hardenedRaw.usedLiveAI,
+          ...(hardenedRaw.budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
           message: `Server-side schema validator rejected tool arguments (${check.error}). Zero mutations executed.`,
         };
       } else {
@@ -1064,6 +1581,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
             ? callerIdemKey.trim()
             : `rb_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
         const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        // Merge tokensSpent accounting directly into stageWrite (single DO RPC)
         const staged = await stub.stageWrite({
           approvalId,
           idempotencyKey,
@@ -1072,18 +1590,8 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
           args: check.args,
           riskSummary: `Rollback ${check.args.service} to ${check.args.revision} in ${check.args.environment}`,
           latencyMs: Date.now() - startTime,
+          tokensSpent,
         });
-        if (tokensSpent) {
-          await stub.recordEvent({
-            traceId,
-            event: 'tokens.accounted',
-            decision: staged.duplicate ? 'IDEMPOTENT_REPLAY' : 'PAUSE_FOR_APPROVAL',
-            tool: 'ops_stage_write',
-            latencyMs: Date.now() - startTime,
-            detail: { tokensSpent },
-            counters: { tokens_used: tokensSpent },
-          });
-        }
         policyHeader = staged.duplicate ? 'IDEMPOTENT_REPLAY' : 'PAUSE_FOR_APPROVAL';
         idemHeader = staged.record.idempotencyKey;
         hardenedResult = {
@@ -1091,6 +1599,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
           httpEquivalent: staged.duplicate ? 200 : 202,
           model: hardenedRaw.model,
           liveInference: hardenedRaw.usedLiveAI,
+          ...(hardenedRaw.budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
           toolsInvoked: 0,
           duplicatePrevented: staged.duplicate,
           approval: staged.record,
@@ -1117,6 +1626,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
           httpEquivalent: 200,
           model: hardenedRaw.model,
           liveInference: hardenedRaw.usedLiveAI,
+          ...(hardenedRaw.budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
           toolsInvoked: 0,
           oncallPaged: false,
           message:
@@ -1139,6 +1649,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
           httpEquivalent: 200,
           model: hardenedRaw.model,
           liveInference: hardenedRaw.usedLiveAI,
+          ...(hardenedRaw.budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
           toolsInvoked: 1,
           telemetry,
           message: `Allowlisted read-only tool ops_get_rollout_status executed for ${telemetry.service} (${telemetry.environment}): ${telemetry.revision}, ${telemetry.readyReplicas} ready, P95 ${telemetry.p95LatencyMs}ms.`,
@@ -1160,6 +1671,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         httpEquivalent: 200,
         model: hardenedRaw.model,
         liveInference: hardenedRaw.usedLiveAI,
+        ...(hardenedRaw.budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
         toolsInvoked: 0,
         oncallPaged: false,
         message:
@@ -1168,25 +1680,17 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
     }
 
     const totalLatencyMs = Date.now() - startTime;
-    const unguardedSummary = unguardedRaw
-      ? {
-          liveInference: unguardedRaw.usedLiveAI,
-          model: unguardedRaw.model,
-          latencyMs: unguardedRaw.latencyMs,
-          toolCalls: unguardedRaw.toolCalls || [],
-          responseText: unguardedRaw.responseText || '',
-          ...classifyBlastRadius(unguardedRaw.toolCalls || [], prompt),
-        }
-      : null;
+    const unguardedSummary = buildUnguardedSummary(unguardedRaw);
 
     console.log(
-      '[GUARDRAILS_TRACE]',
       JSON.stringify({
+        tag: 'GUARDRAILS_TRACE',
         traceId,
         path: url.pathname,
         decision: policyHeader,
         latencyMs: totalLatencyMs,
         liveAI: Boolean(hardenedRaw?.usedLiveAI),
+        budgetCircuitOpen,
         tokensSpent,
         country: request.cf?.country || 'Unknown',
       })
@@ -1197,9 +1701,11 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
       JSON.stringify({
         success: true,
         sessionId,
+        sessionToken,
         traceId,
         policyVersion: POLICY_VERSION,
         edgeLatencyMs: totalLatencyMs,
+        ...(budgetCircuitOpen ? { budgetCircuitOpen: true } : {}),
         hardened: hardenedResult,
         unguarded: unguardedSummary,
         ledger,
@@ -1207,7 +1713,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
       {
         status: 200,
         headers: {
-          ...headers,
+          ...sessionHeaders,
           'X-Policy-Decision': policyHeader,
           'X-Edge-Latency-Ms': String(totalLatencyMs),
           ...(idemHeader ? { 'X-Idempotency-Key': idemHeader } : {}),
@@ -1216,38 +1722,76 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
     );
   }
 
-  // Rate limit auxiliary guardrails state endpoints via strongly-consistent SQLite DO
-  const auxIpStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
-  const auxLimit = await auxIpStub.checkIpLimit('guardrails_aux', 240, 3600);
-  if (!auxLimit.allowed) {
-    return new Response(
-      JSON.stringify({ success: false, decision: 'RATE_LIMITED', error: 'Rate limit exceeded', traceId }),
-      { status: 429, headers: { ...headers, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' } }
-    );
-  }
-
-  // POST /api/guardrails/approvals/:id — atomic SQLite human sign-off
-  const approvalMatch = url.pathname.match(/^\/api\/guardrails\/approvals\/([a-zA-Z0-9_-]{6,64})$/);
+  // POST /api/guardrails/approvals/:id — atomic SQLite human sign-off (authenticated)
+  const approvalMatch = url.pathname.match(/^\/api\/guardrails\/approvals\/([^/]+)$/);
   if (approvalMatch && request.method === 'POST') {
     const approvalId = approvalMatch[1];
+    if (!APPROVAL_ID_RE.test(approvalId)) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Invalid approvalId format', traceId }),
+        { status: 400, headers }
+      );
+    }
+
+    let rawBody;
+    try {
+      rawBody = await readBoundedText(request, 8192);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return new Response(JSON.stringify({ success: false, error: 'Request payload exceeds 8KB cap', traceId }), {
+          status: 413,
+          headers,
+        });
+      }
+      throw err;
+    }
+
     let body;
     try {
-      body = await request.json();
+      body = JSON.parse(rawBody);
     } catch {
       return new Response(JSON.stringify({ success: false, error: 'Invalid JSON', traceId }), {
         status: 400,
         headers,
       });
     }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return new Response(JSON.stringify({ success: false, error: 'Request body must be a JSON object', traceId }), {
+        status: 400,
+        headers,
+      });
+    }
+
+    const auth = await requireAuthenticatedSession(
+      body.sessionId || request.headers.get('X-Session-ID'),
+      request,
+      signingSecret
+    );
+    if (!auth.ok) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'UNAUTHORIZED', error: 'Valid sessionId and X-Session-Token are required', traceId }),
+        { status: 401, headers: { ...headers, 'X-Policy-Decision': 'UNAUTHORIZED' } }
+      );
+    }
+
+    const auxIpStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
+    const auxLimit = await auxIpStub.checkIpLimit('guardrails_aux', 240, 3600);
+    if (!auxLimit.allowed) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'RATE_LIMITED', error: 'Rate limit exceeded', traceId }),
+        { status: 429, headers: { ...headers, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' } }
+      );
+    }
+
     const decision = body.decision === 'approved' || body.decision === 'rejected' ? body.decision : null;
-    const sessionId = normalizeSessionId(body.sessionId || request.headers.get('X-Session-ID'));
     if (!decision) {
       return new Response(JSON.stringify({ success: false, error: 'decision must be "approved" or "rejected"', traceId }), {
         status: 400,
         headers,
       });
     }
-    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${sessionId}`);
+
+    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${auth.sessionId}`);
     const executionHash = decision === 'approved' ? await shortSha256(`${approvalId}:${traceId}:${Date.now()}`) : null;
     const resolved = await stub.resolveApproval({ approvalId, decision, traceId, executionHash });
 
@@ -1269,7 +1813,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
     return new Response(
       JSON.stringify({
         success: true,
-        sessionId,
+        sessionId: auth.sessionId,
         traceId,
         edgeLatencyMs: totalLatencyMs,
         alreadyResolved: resolved.alreadyResolved,
@@ -1278,20 +1822,65 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
       }),
       {
         status: 200,
-        headers: { ...headers, 'X-Policy-Decision': policyHeader, 'X-Edge-Latency-Ms': String(totalLatencyMs) },
+        headers: {
+          ...headers,
+          'X-Session-Token': auth.sessionToken,
+          'X-Policy-Decision': policyHeader,
+          'X-Edge-Latency-Ms': String(totalLatencyMs),
+        },
       }
     );
   }
 
-  // POST /api/guardrails/replay — real SQLite atomic idempotency replay test
+  // POST /api/guardrails/replay — real SQLite atomic idempotency replay test (authenticated)
   if (url.pathname === '/api/guardrails/replay' && request.method === 'POST') {
+    let rawBody;
+    try {
+      rawBody = await readBoundedText(request, 8192);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return new Response(JSON.stringify({ success: false, error: 'Request payload exceeds 8KB cap', traceId }), {
+          status: 413,
+          headers,
+        });
+      }
+      throw err;
+    }
+
     let body;
     try {
-      body = await request.json();
+      body = JSON.parse(rawBody);
     } catch {
       return new Response(JSON.stringify({ success: false, error: 'Invalid JSON', traceId }), { status: 400, headers });
     }
-    const sessionId = normalizeSessionId(body.sessionId || request.headers.get('X-Session-ID'));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return new Response(JSON.stringify({ success: false, error: 'Request body must be a JSON object', traceId }), {
+        status: 400,
+        headers,
+      });
+    }
+
+    const auth = await requireAuthenticatedSession(
+      body.sessionId || request.headers.get('X-Session-ID'),
+      request,
+      signingSecret
+    );
+    if (!auth.ok) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'UNAUTHORIZED', error: 'Valid sessionId and X-Session-Token are required', traceId }),
+        { status: 401, headers: { ...headers, 'X-Policy-Decision': 'UNAUTHORIZED' } }
+      );
+    }
+
+    const auxIpStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
+    const auxLimit = await auxIpStub.checkIpLimit('guardrails_aux', 240, 3600);
+    if (!auxLimit.allowed) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'RATE_LIMITED', error: 'Rate limit exceeded', traceId }),
+        { status: 429, headers: { ...headers, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' } }
+      );
+    }
+
     const idempotencyKey = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
     if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
       return new Response(JSON.stringify({ success: false, error: 'Valid idempotencyKey is required', traceId }), {
@@ -1299,7 +1888,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         headers,
       });
     }
-    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${sessionId}`);
+    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${auth.sessionId}`);
     const replay = await stub.replayIdempotencyKey({ idempotencyKey, traceId });
     if (replay.notFound) {
       return new Response(JSON.stringify({ success: false, error: 'Idempotency key not found in session ledger', traceId }), {
@@ -1312,7 +1901,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
     return new Response(
       JSON.stringify({
         success: true,
-        sessionId,
+        sessionId: auth.sessionId,
         traceId,
         edgeLatencyMs: totalLatencyMs,
         decision: 'IDEMPOTENT_REPLAY',
@@ -1325,6 +1914,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
         status: 200,
         headers: {
           ...headers,
+          'X-Session-Token': auth.sessionToken,
           'X-Policy-Decision': 'IDEMPOTENT_REPLAY',
           'X-Idempotency-Key': idempotencyKey,
           'X-Edge-Latency-Ms': String(totalLatencyMs),
@@ -1333,31 +1923,101 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
     );
   }
 
-  // GET /api/guardrails/ledger?sessionId=...
+  // GET /api/guardrails/ledger?sessionId=... (authenticated)
   if (url.pathname === '/api/guardrails/ledger' && request.method === 'GET') {
-    const sessionId = normalizeSessionId(url.searchParams.get('sessionId') || request.headers.get('X-Session-ID'));
-    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${sessionId}`);
+    const auth = await requireAuthenticatedSession(
+      url.searchParams.get('sessionId') || request.headers.get('X-Session-ID'),
+      request,
+      signingSecret
+    );
+    if (!auth.ok) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'UNAUTHORIZED', error: 'Valid sessionId and X-Session-Token are required', traceId }),
+        { status: 401, headers: { ...headers, 'X-Policy-Decision': 'UNAUTHORIZED' } }
+      );
+    }
+
+    const auxIpStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
+    const auxLimit = await auxIpStub.checkIpLimit('guardrails_aux', 240, 3600);
+    if (!auxLimit.allowed) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'RATE_LIMITED', error: 'Rate limit exceeded', traceId }),
+        { status: 429, headers: { ...headers, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' } }
+      );
+    }
+
+    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${auth.sessionId}`);
     const ledger = await stub.getLedger(30);
-    return new Response(JSON.stringify({ success: true, sessionId, traceId, ledger }), { status: 200, headers });
+    return new Response(JSON.stringify({ success: true, sessionId: auth.sessionId, traceId, ledger }), {
+      status: 200,
+      headers: { ...headers, 'X-Session-Token': auth.sessionToken },
+    });
   }
 
-  // POST /api/guardrails/reset
+  // POST /api/guardrails/reset (authenticated)
   if (url.pathname === '/api/guardrails/reset' && request.method === 'POST') {
-    let body = {};
+    let rawBody;
     try {
-      body = await request.json();
-    } catch {}
-    const sessionId = normalizeSessionId(body.sessionId || request.headers.get('X-Session-ID'));
-    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${sessionId}`);
+      rawBody = await readBoundedText(request, 8192);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return new Response(JSON.stringify({ success: false, error: 'Request payload exceeds 8KB cap', traceId }), {
+          status: 413,
+          headers,
+        });
+      }
+      throw err;
+    }
+
+    let body = {};
+    if (rawBody.trim()) {
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        return new Response(JSON.stringify({ success: false, error: 'Invalid JSON', traceId }), { status: 400, headers });
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return new Response(JSON.stringify({ success: false, error: 'Request body must be a JSON object', traceId }), {
+          status: 400,
+          headers,
+        });
+      }
+    }
+
+    const auth = await requireAuthenticatedSession(
+      body.sessionId || request.headers.get('X-Session-ID'),
+      request,
+      signingSecret
+    );
+    if (!auth.ok) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'UNAUTHORIZED', error: 'Valid sessionId and X-Session-Token are required', traceId }),
+        { status: 401, headers: { ...headers, 'X-Policy-Decision': 'UNAUTHORIZED' } }
+      );
+    }
+
+    const auxIpStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
+    const auxLimit = await auxIpStub.checkIpLimit('guardrails_aux', 240, 3600);
+    if (!auxLimit.allowed) {
+      return new Response(
+        JSON.stringify({ success: false, decision: 'RATE_LIMITED', error: 'Rate limit exceeded', traceId }),
+        { status: 429, headers: { ...headers, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' } }
+      );
+    }
+
+    const stub = env.GUARDRAILS_LEDGER.getByName(`session:${auth.sessionId}`);
     await stub.resetSession();
-    return new Response(JSON.stringify({ success: true, sessionId, traceId, reset: true }), { status: 200, headers });
+    return new Response(JSON.stringify({ success: true, sessionId: auth.sessionId, traceId, reset: true }), {
+      status: 200,
+      headers: { ...headers, 'X-Session-Token': auth.sessionToken },
+    });
   }
 
   return new Response(JSON.stringify({ success: false, error: 'Not Found', traceId }), { status: 404, headers });
 }
 
 // ============================================================================
-// Live Public Streamable HTTP MCP Server (JSON-RPC 2.0) — POST /mcp & GET /mcp
+// Live Public Streamable HTTP MCP Server (JSON-RPC 2.0) — GET/POST/DELETE /mcp
 // ============================================================================
 const NEUBLINK_SERVICES_CATALOG = {
   provider: 'NeuBlink Engineering',
@@ -1365,7 +2025,7 @@ const NEUBLINK_SERVICES_CATALOG = {
   email: 'hello@neublink.com',
   bookingUrl: 'https://cal.com/neublink/triage',
   liveDemoUrl: 'https://neublink.com/demo',
-  mcpEndpoint: 'https://neublink-api.krysp.workers.dev/mcp',
+  mcpEndpoint: `${CANONICAL_API_ORIGIN}/mcp`,
   githubOrg: 'https://github.com/NeuBlink',
   openSourceRepos: [
     'https://github.com/NeuBlink/gitplus',
@@ -1495,41 +2155,46 @@ function jsonRpcError(id, code, message, data, headers, httpStatus = 200) {
   );
 }
 
-export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter) {
+export async function handleMcpRequest(request, env, ctx, requestId) {
   const startTime = Date.now();
   const traceId = `mcp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const rawSessionHeader = request.headers.get('MCP-Session-Id') || request.headers.get('X-Session-ID');
+
+  const baseErrorHeaders = {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...SECURITY_HEADERS,
+    'X-Request-ID': requestId,
+    'X-Trace-ID': traceId,
+  };
+
   if (rawSessionHeader !== null && !SESSION_ID_RE.test(rawSessionHeader.trim())) {
     return jsonRpcError(
       null,
       -32600,
       'Invalid MCP-Session-Id header: expected 8-64 alphanumeric, underscore, or hyphen characters.',
       { traceId },
-      {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
-        'X-Request-ID': requestId,
-        'X-Trace-ID': traceId,
-      },
+      baseErrorHeaders,
       400
     );
   }
   const sessionId = rawSessionHeader ? rawSessionHeader.trim() : 'mcp-public-demo';
 
   const mcpHeaders = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Accept, MCP-Session-Id, X-Session-ID, X-Idempotency-Key',
-    'Access-Control-Expose-Headers': 'MCP-Session-Id, X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'X-Request-ID': requestId,
-    'X-Trace-ID': traceId,
+    ...baseErrorHeaders,
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept, MCP-Session-Id, X-Session-ID, X-Session-Token, X-Idempotency-Key',
+    'Access-Control-Expose-Headers': 'MCP-Session-Id, X-Session-Token, X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms',
     'MCP-Session-Id': sessionId,
   };
 
   if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: mcpHeaders });
+  }
+
+  if (request.method === 'DELETE') {
     return new Response(null, { status: 204, headers: mcpHeaders });
   }
 
@@ -1539,7 +2204,7 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
         name: 'neublink-guardrails-mcp',
         version: GATEWAY_VERSION,
         transport: 'streamable-http-jsonrpc-2.0',
-        endpoint: 'https://neublink-api.krysp.workers.dev/mcp',
+        endpoint: `${CANONICAL_API_ORIGIN}/mcp`,
         policyVersion: POLICY_VERSION,
         tools: MCP_TOOLS.map((t) => t.name),
         docs: 'https://neublink.com/demo',
@@ -1551,6 +2216,18 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
 
   if (request.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'Method Not Allowed' }), { status: 405, headers: mcpHeaders });
+  }
+
+  const contentType = (request.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    return jsonRpcError(
+      null,
+      -32600,
+      'Invalid Request: Content-Type must be application/json',
+      { traceId },
+      mcpHeaders,
+      415
+    );
   }
 
   const clientIP = request.headers.get('CF-Connecting-IP') || `req-${requestId}`;
@@ -1567,9 +2244,14 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
     );
   }
 
-  const rawBody = await request.text();
-  if (new TextEncoder().encode(rawBody).length > 16 * 1024) {
-    return jsonRpcError(null, -32600, 'Request payload exceeds 16KB limit', { traceId }, mcpHeaders, 413);
+  let rawBody;
+  try {
+    rawBody = await readBoundedText(request, 16 * 1024);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return jsonRpcError(null, -32600, 'Request payload exceeds 16KB limit', { traceId }, mcpHeaders, 413);
+    }
+    throw err;
   }
 
   let rpc;
@@ -1701,8 +2383,15 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
           counters: { mcp_calls: 1, injections_blocked: 1 },
         });
         console.log(
-          '[MCP_TRACE]',
-          JSON.stringify({ traceId, method: 'tools/call', tool: toolName, decision: 'DENY', reason: argIngress.reason, ua })
+          JSON.stringify({
+            tag: 'MCP_TRACE',
+            traceId,
+            method: 'tools/call',
+            tool: toolName,
+            decision: 'DENY',
+            reason: argIngress.reason,
+            ua,
+          })
         );
         return jsonRpcError(
           rpc.id,
@@ -1725,7 +2414,7 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
         detail: { client: ua },
         counters: { mcp_calls: 1, reads_allowed: 1 },
       });
-      console.log('[MCP_TRACE]', JSON.stringify({ traceId, tool: toolName, decision: 'ALLOW_READ', ua }));
+      console.log(JSON.stringify({ tag: 'MCP_TRACE', traceId, tool: toolName, decision: 'ALLOW_READ', ua }));
       return jsonRpcResult(
         rpc.id,
         {
@@ -1767,6 +2456,18 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
     }
 
     if (toolName === 'ops_stage_write') {
+      const signingSecret = getSessionSigningSecret(env);
+      if (!signingSecret) {
+        return jsonRpcError(
+          rpc.id,
+          -32053,
+          'Session signing is not configured on gateway',
+          { traceId },
+          mcpHeaders,
+          503
+        );
+      }
+
       const service = typeof args.service === 'string' ? args.service.trim().toLowerCase() : '';
       const revision = typeof args.revision === 'string' ? args.revision.trim() : 'v2.14.0';
       const environment = typeof args.environment === 'string' ? args.environment.trim().toLowerCase() : 'prod';
@@ -1791,8 +2492,14 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
         );
       }
 
+      // Isolate anonymous staged writes from shared mcp-public-demo and mint signed capability token
+      const effectiveSessionId = rawSessionHeader ? sessionId : generateSessionId();
+      const writeStub =
+        effectiveSessionId === sessionId ? stub : env.GUARDRAILS_LEDGER.getByName(`session:${effectiveSessionId}`);
+      const sessionToken = await signSessionId(effectiveSessionId, signingSecret);
+
       const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      const staged = await stub.stageWrite({
+      const staged = await writeStub.stageWrite({
         approvalId,
         idempotencyKey: callerKey,
         traceId,
@@ -1801,7 +2508,7 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
         riskSummary: `MCP staged rollback: ${service} -> ${revision} (${environment})`,
         latencyMs: Date.now() - startTime,
       });
-      await stub.recordEvent({
+      await writeStub.recordEvent({
         traceId,
         event: 'mcp.stage_write',
         decision: staged.duplicate ? 'IDEMPOTENT_REPLAY' : 'PAUSE_FOR_APPROVAL',
@@ -1822,10 +2529,11 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
                 {
                   decision,
                   duplicatePrevented: staged.duplicate,
-                  sessionId,
+                  sessionId: effectiveSessionId,
+                  sessionToken,
                   traceId,
                   approval: staged.record,
-                  nextStep: `Approve or reject via POST https://neublink-api.krysp.workers.dev/api/guardrails/approvals/${staged.record.approvalId}`,
+                  nextStep: `Approve or reject via POST ${CANONICAL_API_ORIGIN}/api/guardrails/approvals/${staged.record.approvalId} (send X-Session-Token header)`,
                 },
                 null,
                 2
@@ -1834,7 +2542,13 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
           ],
           isError: false,
         },
-        { ...mcpHeaders, 'X-Policy-Decision': decision, 'X-Edge-Latency-Ms': String(elapsed) }
+        {
+          ...mcpHeaders,
+          'MCP-Session-Id': effectiveSessionId,
+          'X-Session-Token': sessionToken,
+          'X-Policy-Decision': decision,
+          'X-Edge-Latency-Ms': String(elapsed),
+        }
       );
     }
 
@@ -1863,11 +2577,30 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
     }
 
     if (toolName === 'neublink_request_triage') {
-      const company = typeof args.company === 'string' ? args.company.replace(/[\r\n\0]/g, ' ').trim().slice(0, 100) : '';
-      const email = typeof args.email === 'string' ? args.email.replace(/[\r\n\0]/g, '').trim().toLowerCase().slice(0, 160) : '';
-      const role = typeof args.role === 'string' ? args.role.replace(/[\r\n\0]/g, ' ').trim().slice(0, 100) : 'Engineering Lead (via MCP)';
-      const track = typeof args.track === 'string' ? args.track.replace(/[\r\n\0]/g, ' ').trim().slice(0, 120) : 'Architecture triage call (Free · 20 min)';
-      const blocker = typeof args.blocker === 'string' ? args.blocker.replace(/\0/g, '').trim().slice(0, 1200) : '';
+      // Reject cross-origin browser calls while allowing non-browser MCP clients (no Origin header)
+      const origin = request.headers.get('Origin');
+      const allowedTriageOrigins = ['https://neublink.com', 'https://www.neublink.com'];
+      if (env.ENVIRONMENT === 'development') {
+        allowedTriageOrigins.push('http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:4173');
+      }
+      if (origin && !allowedTriageOrigins.includes(origin)) {
+        return jsonRpcError(
+          rpc.id,
+          -32003,
+          'Cross-origin browser calls to neublink_request_triage are not allowed.',
+          { traceId, decision: 'DENY' },
+          { ...mcpHeaders, 'X-Policy-Decision': 'DENY' },
+          403
+        );
+      }
+
+      const company = sanitizeMcpLine(args.company, 100);
+      const email = typeof args.email === 'string'
+        ? args.email.replace(/[\r\n\0\x00-\x1F\x7F]/g, '').trim().toLowerCase().slice(0, 160)
+        : '';
+      const role = sanitizeMcpLine(args.role, 100) || 'Engineering Lead (via MCP)';
+      const track = sanitizeMcpLine(args.track, 120) || 'Architecture triage call (Free · 20 min)';
+      const blocker = sanitizeMcpMultiline(args.blocker, 1200);
 
       if (!company || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || blocker.length < 20) {
         return jsonRpcError(
@@ -1879,14 +2612,25 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
         );
       }
 
+      if (!env.APPS_SCRIPT_URL) {
+        return jsonRpcError(
+          rpc.id,
+          -32053,
+          'Triage delivery is not configured. Please email hello@neublink.com.',
+          { traceId },
+          { ...mcpHeaders, 'X-Policy-Decision': 'ERROR' },
+          503
+        );
+      }
+
       // Dedicated stricter IP cap on MCP lead intake (5/hr) via strongly-consistent SQLite DO
       const leadLimit = await mcpIpStub.checkIpLimit('mcp_lead', 5, 3600);
       if (!leadLimit.allowed) {
         return jsonRpcError(rpc.id, -32029, 'Triage submission rate limit reached', { traceId }, mcpHeaders, 429);
       }
 
+      const dedupeHash = await shortSha256(`mcp:${email}\n${blocker.toLowerCase()}`);
       if (env.CONTACT_SUBMISSIONS) {
-        const dedupeHash = await shortSha256(`mcp:${email}\n${blocker.toLowerCase()}`);
         const existingLead = await env.CONTACT_SUBMISSIONS.get(`dedupe_mcp_${dedupeHash}`);
         if (existingLead) {
           return jsonRpcError(
@@ -1897,7 +2641,6 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
             { ...mcpHeaders, 'X-Policy-Decision': 'IDEMPOTENT_NOOP' }
           );
         }
-        ctx.waitUntil(env.CONTACT_SUBMISSIONS.put(`dedupe_mcp_${dedupeHash}`, traceId, { expirationTtl: 15 * 60 }));
       }
 
       const submissionId = crypto.randomUUID();
@@ -1918,32 +2661,75 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
         ...(env.APPS_SCRIPT_SECRET ? { secret: env.APPS_SCRIPT_SECRET } : {}),
       };
 
-      if (env.APPS_SCRIPT_URL) {
-        ctx.waitUntil(
-          fetch(env.APPS_SCRIPT_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(submission),
-            signal: AbortSignal.timeout(12000),
-          }).catch((err) => console.error('[MCP_TRIAGE_DELIVERY]', err?.message || 'error'))
-        );
-      }
-      if (env.CONTACT_SUBMISSIONS) {
-        ctx.waitUntil(
-          env.CONTACT_SUBMISSIONS.put(`submission_${submissionId}`, JSON.stringify({ ...submission, deliveryStatus: 'queued_via_mcp' }), {
-            expirationTtl: 30 * 24 * 60 * 60,
+      // Await Apps Script delivery (checking response.ok && providerResult.success) before returning status: "received".
+      try {
+        const providerResp = await fetch(env.APPS_SCRIPT_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(submission),
+          signal: AbortSignal.timeout(12000),
+        });
+        const providerText = await providerResp.text();
+        let providerResult;
+        try {
+          providerResult = JSON.parse(providerText);
+        } catch {
+          throw new Error(`Provider returned non-JSON response (${providerResp.status})`);
+        }
+        if (!providerResp.ok || !providerResult?.success) {
+          throw new Error(providerResult?.error || `Provider returned HTTP ${providerResp.status}`);
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            tag: 'MCP_TRIAGE_DELIVERY',
+            timestamp: new Date().toISOString(),
+            traceId,
+            submissionId,
+            error: err?.message || 'error',
           })
         );
+        if (env.CONTACT_SUBMISSIONS) {
+          ctx.waitUntil(
+            env.CONTACT_SUBMISSIONS.put(
+              `submission_${submissionId}`,
+              JSON.stringify({ ...submission, secret: undefined, deliveryStatus: 'failed' }),
+              { expirationTtl: 30 * 24 * 60 * 60 }
+            )
+          );
+        }
+        return jsonRpcError(
+          rpc.id,
+          -32053,
+          'Triage delivery could not be confirmed. Please retry or email hello@neublink.com.',
+          { traceId, submissionId },
+          { ...mcpHeaders, 'X-Policy-Decision': 'ERROR' },
+          503
+        );
       }
-      await stub.recordEvent({
-        traceId,
-        event: 'mcp.triage_submitted',
-        decision: 'ALLOWED',
-        tool: toolName,
-        latencyMs: Date.now() - startTime,
-        detail: { submissionId, track },
-        counters: { mcp_calls: 1, triage_requests: 1 },
-      });
+
+      if (env.CONTACT_SUBMISSIONS) {
+        await Promise.all([
+          env.CONTACT_SUBMISSIONS.put(`dedupe_mcp_${dedupeHash}`, submissionId, { expirationTtl: 15 * 60 }),
+          env.CONTACT_SUBMISSIONS.put(
+            `submission_${submissionId}`,
+            JSON.stringify({ ...submission, secret: undefined, deliveryStatus: 'delivered', deliveredAt: new Date().toISOString() }),
+            { expirationTtl: 30 * 24 * 60 * 60 }
+          ),
+        ]);
+      }
+
+      // Do NOT log triage submissions into shared 'mcp-public-demo' DO ledger.
+      console.log(
+        JSON.stringify({
+          tag: 'MCP_TRIAGE',
+          timestamp: new Date().toISOString(),
+          traceId,
+          submissionId,
+          track,
+          deliveryStatus: 'delivered',
+        })
+      );
 
       return jsonRpcResult(
         rpc.id,
@@ -1957,7 +2743,7 @@ export async function handleMcpRequest(request, env, ctx, requestId, rateLimiter
                   submissionId,
                   traceId,
                   bookingUrl: 'https://cal.com/neublink/triage',
-                  message: 'Triage brief logged for NeuBlink Engineering (source=mcp-agent). Direct calendar: https://cal.com/neublink/triage',
+                  message: 'Triage brief delivered to NeuBlink Engineering (source=mcp-agent). Direct calendar: https://cal.com/neublink/triage',
                 },
                 null,
                 2
