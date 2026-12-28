@@ -2,6 +2,7 @@
 
 [![Adversarial Evals CI](https://github.com/NeuBlink/agent-guardrails-kit/actions/workflows/adversarial-evals.yml/badge.svg)](https://github.com/NeuBlink/agent-guardrails-kit/actions/workflows/adversarial-evals.yml)
 [![Glama MCP Server](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit/badges/score.svg)](https://glama.ai/mcp/servers/NeuBlink/agent-guardrails-kit)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/neublink/agent-guardrails-kit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Standalone, fail-closed AI agent guardrails runtime and **Streamable HTTP MCP (JSON-RPC 2.0)** gateway built on **Cloudflare Workers AI** and **SQLite-backed Durable Objects**, paired with a **38/38 live adversarial, session-auth & MCP conformance CI eval suite**.
