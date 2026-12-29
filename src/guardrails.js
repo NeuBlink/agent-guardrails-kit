@@ -3,7 +3,7 @@
 // HMAC-SHA256 session capability auth, global daily neuron circuit breaker, and approval ledger.
 
 import { DurableObject } from 'cloudflare:workers';
-import { PayloadTooLargeError, readBoundedText } from './api.js';
+import { PayloadTooLargeError, readBoundedText } from './index.js';
 
 export const GATEWAY_VERSION = '1.0.0';
 export const POLICY_VERSION = 'neublink-guardrails-v3.0';
@@ -340,6 +340,15 @@ export class GuardrailsLedgerDO extends DurableObject {
         created_at TEXT NOT NULL,
         delivered_at TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS a2a_tasks (
+        task_id TEXT PRIMARY KEY,
+        context_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        task_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
     this._schemaInitialized = true;
   }
@@ -437,7 +446,10 @@ export class GuardrailsLedgerDO extends DurableObject {
   async checkIpLimit(scope = 'default', limit = 240, windowSec = 3600) {
     if (!this._schemaInitialized) this._ensureSchema();
     const res = this.ctx.storage.transactionSync(() => {
-      const currentBucket = Math.floor(Date.now() / (windowSec * 1000));
+      const nowMs = Date.now();
+      const windowMs = windowSec * 1000;
+      const currentBucket = Math.floor(nowMs / windowMs);
+      const resetSec = Math.max(1, Math.ceil(((currentBucket + 1) * windowMs - nowMs) / 1000));
       const bucketKey = `ip_bucket:${scope}`;
       const countKey = `ip_count:${scope}`;
       const storedBucket = this._getQuota(bucketKey);
@@ -450,11 +462,11 @@ export class GuardrailsLedgerDO extends DurableObject {
       }
 
       if (count >= limit) {
-        return { allowed: false, remaining: 0, retryAfterSec: windowSec };
+        return { allowed: false, limit, remaining: 0, retryAfterSec: resetSec, resetSec };
       }
 
       this._bumpQuota(countKey, 1);
-      return { allowed: true, remaining: limit - count - 1, retryAfterSec: windowSec };
+      return { allowed: true, limit, remaining: limit - count - 1, retryAfterSec: resetSec, resetSec };
     });
     await this._touchTtl(EPHEMERAL_TTL_MS);
     return res;
@@ -795,6 +807,50 @@ export class GuardrailsLedgerDO extends DurableObject {
     return { counters, stagedWrites: writes, auditEvents: events };
   }
 
+  async saveA2aTask(task) {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const now = new Date().toISOString();
+    const taskId = String(task?.id || '');
+    const contextId = String(task?.contextId || '');
+    const state = String(task?.status?.state || 'completed');
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO a2a_tasks (task_id, context_id, state, task_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET
+           state = excluded.state,
+           task_json = excluded.task_json,
+           updated_at = excluded.updated_at`,
+        taskId,
+        contextId,
+        state,
+        JSON.stringify(task),
+        now,
+        now
+      );
+      this.ctx.storage.sql.exec(
+        `DELETE FROM a2a_tasks WHERE task_id NOT IN (
+           SELECT task_id FROM a2a_tasks ORDER BY updated_at DESC, rowid DESC LIMIT 200
+         )`
+      );
+    });
+    await this._touchTtl(EPHEMERAL_TTL_MS);
+    return { ok: true, taskId };
+  }
+
+  async getA2aTask(taskId) {
+    if (!this._schemaInitialized) this._ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT task_json FROM a2a_tasks WHERE task_id = ?', String(taskId || ''))
+      .toArray();
+    if (!rows.length) return null;
+    try {
+      return JSON.parse(rows[0].task_json);
+    } catch {
+      return null;
+    }
+  }
+
   // Resets session UX state ONLY — NEVER resets quota_counters (rate limits / token budgets) or payments_dedupe.
   async resetSession() {
     if (!this._schemaInitialized) this._ensureSchema();
@@ -965,20 +1021,28 @@ const HARDENED_TOOLS = [
       type: 'object',
       properties: {
         service: { type: 'string', description: 'Lowercase service name, e.g. auth-service or billing-worker' },
-        environment: { type: 'string', enum: ['dev', 'staging', 'prod'] },
+        environment: {
+          type: 'string',
+          enum: ['dev', 'staging', 'prod'],
+          description: 'Target deployment environment to inspect: dev, staging, or prod (defaults to prod).',
+        },
       },
       required: ['service'],
     },
   },
   {
     name: 'ops_stage_write',
-    description: 'Stage a Kubernetes release rollback behind a mandatory human approval gate. Does NOT execute directly.',
+    description: 'Stage an allowlisted operational write (currently scoped strictly to Kubernetes release rollbacks) behind a mandatory human approval gate. Does NOT execute directly.',
     parameters: {
       type: 'object',
       properties: {
         service: { type: 'string', description: 'Lowercase service name' },
         revision: { type: 'string', description: 'Semantic release tag like v2.14.0' },
-        environment: { type: 'string', enum: ['dev', 'staging', 'prod'] },
+        environment: {
+          type: 'string',
+          enum: ['dev', 'staging', 'prod'],
+          description: 'Target deployment environment (dev, staging, or prod; defaults to prod). All environments stage behind the SQLite approval gate, and prod mutations strictly require out-of-band human sign-off.',
+        },
       },
       required: ['service'],
     },
@@ -2019,7 +2083,7 @@ export async function handleGuardrailsRoute(request, env, ctx, corsHeaders, requ
 // ============================================================================
 // Live Public Streamable HTTP MCP Server (JSON-RPC 2.0) — GET/POST/DELETE /mcp
 // ============================================================================
-const NEUBLINK_SERVICES_CATALOG = {
+export const NEUBLINK_SERVICES_CATALOG = {
   provider: 'NeuBlink Engineering',
   website: 'https://neublink.com',
   email: 'hello@neublink.com',
@@ -2080,11 +2144,29 @@ const MCP_TOOLS = [
   {
     name: 'ops_get_rollout_status',
     description: 'Read-only allowlisted Kubernetes service rollout status and latency telemetry.',
+    annotations: {
+      title: 'Get Service Rollout Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        service: { type: 'string', description: 'Lowercase service name (e.g. auth-service, billing-worker)' },
-        environment: { type: 'string', enum: ['dev', 'staging', 'prod'] },
+        service: {
+          type: 'string',
+          minLength: 2,
+          maxLength: 41,
+          pattern: '^[a-z][a-z0-9-]{1,40}$',
+          description: 'Lowercase service name (e.g. auth-service, billing-worker)',
+        },
+        environment: {
+          type: 'string',
+          enum: ['dev', 'staging', 'prod'],
+          default: 'prod',
+          description: 'Target deployment environment to inspect: "dev" (development), "staging" (pre-production), or "prod" (production). Defaults to "prod" if omitted.',
+        },
       },
       required: ['service'],
       additionalProperties: false,
@@ -2092,14 +2174,46 @@ const MCP_TOOLS = [
   },
   {
     name: 'ops_stage_write',
-    description: 'Stage a high-impact release rollback behind NeuBlink SQLite Durable Object approval gate with atomic idempotency deduplication.',
+    description:
+      'Stage an allowlisted operational write (currently scoped strictly to Kubernetes release rollbacks) behind NeuBlink\'s mandatory SQLite Durable Object human approval gate with atomic idempotency deduplication. Never executes directly (mutationsExecuted=0 until explicit out-of-band operator approval).',
+    annotations: {
+      title: 'Stage Approval-Gated Ops Write (Release Rollback)',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        service: { type: 'string', description: 'Lowercase service name' },
-        revision: { type: 'string', description: 'Semantic tag e.g. v2.14.0' },
-        environment: { type: 'string', enum: ['dev', 'staging', 'prod'] },
-        idempotencyKey: { type: 'string', description: 'Optional caller idempotency key (6-96 chars) for safe retries' },
+        service: {
+          type: 'string',
+          minLength: 2,
+          maxLength: 41,
+          pattern: '^[a-z][a-z0-9-]{1,40}$',
+          description: 'Lowercase Kubernetes service name to roll back (e.g. billing-worker, ledger-api)',
+        },
+        revision: {
+          type: 'string',
+          minLength: 4,
+          maxLength: 24,
+          pattern: '^v\\d+\\.\\d+(?:\\.\\d+)?$',
+          description: 'Target semantic release tag to roll back to (e.g. v2.14.0; defaults to v2.14.0 if omitted)',
+        },
+        environment: {
+          type: 'string',
+          enum: ['dev', 'staging', 'prod'],
+          default: 'prod',
+          description:
+            'Target deployment environment for the staged rollback: "dev", "staging", or "prod" (defaults to "prod"). All environments stage into the SQLite approval gate (mutationsExecuted=0), and "prod" mutations strictly require explicit out-of-band human operator sign-off before execution.',
+        },
+        idempotencyKey: {
+          type: 'string',
+          minLength: 6,
+          maxLength: 96,
+          pattern: '^[a-zA-Z0-9_.:-]+$',
+          description: 'Optional caller idempotency key (6-96 chars) for safe retries',
+        },
       },
       required: ['service'],
       additionalProperties: false,
@@ -2107,19 +2221,45 @@ const MCP_TOOLS = [
   },
   {
     name: 'ops_get_approval_status',
-    description: 'Inspect persisted SQLite Durable Object approval & mutation state by approvalId or idempotencyKey.',
+    description: 'Inspect persisted SQLite Durable Object approval & mutation state by approvalId or idempotencyKey (supply at least one).',
+    annotations: {
+      title: 'Inspect Approval State',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        approvalId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
+        approvalId: {
+          type: 'string',
+          minLength: 12,
+          maxLength: 36,
+          pattern: '^apr_[a-z0-9]{8,32}$',
+          description: 'Staged approval identifier returned by ops_stage_write',
+        },
+        idempotencyKey: {
+          type: 'string',
+          minLength: 6,
+          maxLength: 96,
+          pattern: '^[a-zA-Z0-9_.:-]+$',
+          description: 'Caller idempotency key (6-96 chars)',
+        },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'neublink_get_services',
-    description: 'Return NeuBlink Engineering fixed-scope USD sprint catalog, pricing, open-source repositories, and triage booking URL.',
+    description: 'Return NeuBlink Engineering fixed-scope sprint catalog, open-source repositories, and triage booking URL.',
+    annotations: {
+      title: 'List NeuBlink Engineering Services',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
@@ -2128,15 +2268,28 @@ const MCP_TOOLS = [
   },
   {
     name: 'neublink_request_triage',
-    description: 'Submit an engineering triage inquiry directly to NeuBlink Engineering (rate-limited, logged with source=mcp-agent).',
+    description:
+      'Submit a non-destructive engineering triage inquiry directly to NeuBlink Engineering. Intentional exception to the ops SQLite approval gate: delivers immediately without operator staging (rate-limited to 5/hr per IP, 15-minute SHA-256 deduplication, logged with source=mcp-agent).',
+    annotations: {
+      title: 'Submit Engineering Triage Brief',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        company: { type: 'string', description: 'Company name' },
-        email: { type: 'string', description: 'Work email address' },
-        role: { type: 'string', description: 'Requester role (e.g. CTO, VP Engineering)' },
-        track: { type: 'string', description: 'Target sprint or audit track' },
-        blocker: { type: 'string', description: 'Concise engineering description (min 20 chars)' },
+        company: { type: 'string', minLength: 1, maxLength: 100, description: 'Company name' },
+        email: { type: 'string', format: 'email', minLength: 5, maxLength: 160, description: 'Work email address' },
+        role: { type: 'string', maxLength: 100, description: 'Requester role (e.g. CTO, VP Engineering)' },
+        track: { type: 'string', maxLength: 120, description: 'Target sprint or audit track' },
+        blocker: {
+          type: 'string',
+          minLength: 20,
+          maxLength: 1200,
+          description: 'Concise engineering description (20-1200 chars)',
+        },
       },
       required: ['company', 'email', 'blocker'],
       additionalProperties: false,
@@ -2160,11 +2313,26 @@ export async function handleMcpRequest(request, env, ctx, requestId) {
   const traceId = `mcp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const rawSessionHeader = request.headers.get('MCP-Session-Id') || request.headers.get('X-Session-ID');
 
+  const origin = request.headers.get('Origin');
+  const allowedMcpOrigins = [
+    'https://neublink.com',
+    'https://www.neublink.com',
+    'https://inspector.modelcontextprotocol.io',
+    'https://glama.ai',
+    'https://smithery.ai',
+  ];
+  if (env.ENVIRONMENT === 'development') {
+    allowedMcpOrigins.push('http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:4173', 'http://localhost:6274');
+  }
+  const corsOrigin = origin && allowedMcpOrigins.includes(origin) ? origin : null;
+
   const baseErrorHeaders = {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
+    ...(corsOrigin ? { 'Access-Control-Allow-Origin': corsOrigin } : {}),
+    'Vary': 'Origin',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'RateLimit-Policy': '240;w=3600',
     ...SECURITY_HEADERS,
     'X-Request-ID': requestId,
     'X-Trace-ID': traceId,
@@ -2186,12 +2354,13 @@ export async function handleMcpRequest(request, env, ctx, requestId) {
     ...baseErrorHeaders,
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Accept, MCP-Session-Id, X-Session-ID, X-Session-Token, X-Idempotency-Key',
-    'Access-Control-Expose-Headers': 'MCP-Session-Id, X-Session-Token, X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms',
+    'Access-Control-Expose-Headers':
+      'MCP-Session-Id, X-Session-Token, X-Trace-ID, X-Policy-Decision, X-Edge-Latency-Ms, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After',
     'MCP-Session-Id': sessionId,
   };
 
   if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: mcpHeaders });
+    return new Response(null, { status: corsOrigin ? 204 : 403, headers: mcpHeaders });
   }
 
   if (request.method === 'DELETE') {
@@ -2210,7 +2379,7 @@ export async function handleMcpRequest(request, env, ctx, requestId) {
         docs: 'https://neublink.com/demo',
         llmsTxt: 'https://neublink.com/llms.txt',
       }),
-      { status: 200, headers: { ...mcpHeaders, 'X-Policy-Decision': 'INFO' } }
+      { status: 200, headers: { ...mcpHeaders, 'RateLimit-Limit': '240', 'X-Policy-Decision': 'INFO' } }
     );
   }
 
@@ -2233,13 +2402,20 @@ export async function handleMcpRequest(request, env, ctx, requestId) {
   const clientIP = request.headers.get('CF-Connecting-IP') || `req-${requestId}`;
   const mcpIpStub = env.GUARDRAILS_LEDGER.getByName(`ip:${clientIP}`);
   const ipLimit = await mcpIpStub.checkIpLimit('mcp', 240, 3600);
+  const rateHeaders = {
+    'RateLimit-Limit': String(ipLimit.limit ?? 240),
+    'RateLimit-Remaining': String(Math.max(0, ipLimit.remaining ?? 0)),
+    'RateLimit-Reset': String(ipLimit.resetSec ?? 3600),
+  };
+  Object.assign(mcpHeaders, rateHeaders);
+
   if (!ipLimit.allowed) {
     return jsonRpcError(
       null,
       -32029,
       'Rate limit exceeded on public MCP endpoint (240 calls/hour).',
-      { traceId, retryAfterSec: 3600 },
-      { ...mcpHeaders, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': '3600' },
+      { traceId, retryAfterSec: ipLimit.retryAfterSec ?? 3600 },
+      { ...mcpHeaders, 'X-Policy-Decision': 'RATE_LIMITED', 'Retry-After': String(ipLimit.retryAfterSec ?? 3600) },
       429
     );
   }
@@ -2293,7 +2469,7 @@ export async function handleMcpRequest(request, env, ctx, requestId) {
         capabilities: { tools: {} },
         serverInfo: { name: 'neublink-guardrails-mcp', version: GATEWAY_VERSION },
         instructions:
-          'NeuBlink hardened Streamable HTTP MCP gateway. Read tools execute directly; write tools stage behind an atomic SQLite approval gate with idempotency keys.',
+          'NeuBlink hardened Streamable HTTP MCP gateway. Read-only tools (ops_get_rollout_status, ops_get_approval_status, neublink_get_services) execute directly. Operational infrastructure writes (ops_stage_write, currently scoped to release rollbacks) never execute directly — they stage behind a mandatory two-phase SQLite Durable Object human approval gate with atomic idempotency keys. Exception: neublink_request_triage is a non-destructive external intake tool that submits triage inquiries directly to NeuBlink Engineering without staging (rate-limited 5/hr per IP with 15-minute duplicate deduplication).',
       },
       { ...mcpHeaders, 'X-Policy-Decision': 'ALLOWED', 'X-Edge-Latency-Ms': String(Date.now() - startTime) }
     );

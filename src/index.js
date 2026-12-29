@@ -1,66 +1,78 @@
 // NeuBlink Agent Guardrails Kit — Standalone Cloudflare Worker Entrypoint
-// Routes Streamable HTTP MCP (/mcp), Guardrails API (/api/guardrails/*), and Health (/api/health).
+// Routes Streamable HTTP MCP (/mcp), A2A v0.3 (/a2a), RFC 9728 OAuth Protected Resource
+// Metadata (/.well-known/oauth-protected-resource), Guardrails API (/api/guardrails/*),
+// and Health (/api/health).
 
 import { GuardrailsLedgerDO, handleGuardrailsRoute, handleMcpRequest } from './guardrails.js';
+import { handleA2aRequest } from './a2a.js';
 
 export { GuardrailsLedgerDO };
 
-// Isolate-local fallback window store used only when no distributed RATE_LIMITER KV is bound.
-// Per-session request & token budgets remain strictly enforced in SQLite via GuardrailsLedgerDO.
-const localWindows = new Map();
+const SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+  'Referrer-Policy': 'no-referrer',
+};
 
-class RateLimiter {
-  constructor(env) {
-    this.env = env;
-    this.store = env.RATE_LIMITER || null;
+export class PayloadTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`Request body exceeds ${maxBytes} bytes`);
+    this.name = 'PayloadTooLargeError';
+    this.status = 413;
+  }
+}
+
+// Streaming bounded request body reader: cancels stream immediately with 413 if cumulative bytes exceed maxBytes.
+export async function readBoundedText(request, maxBytes) {
+  const contentLength = request.headers.get('content-length');
+  if (contentLength !== null) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await request.body?.cancel();
+      } catch {}
+      throw new PayloadTooLargeError(maxBytes);
+    }
   }
 
-  async checkLimit(identifier, limit = 60, windowSec = 3600) {
-    const bucket = Math.floor(Date.now() / (windowSec * 1000));
-    const key = `rate_limit:${identifier}:${bucket}`;
-
-    if (this.store) {
-      let count = 0;
-      try {
-        const current = await this.store.get(key);
-        count = current ? parseInt(current, 10) : 0;
-      } catch (err) {
-        console.error('[RATE_LIMITER] KV read error:', err?.message || 'error');
-        return { allowed: this.env.ENVIRONMENT === 'development', remaining: 0, unavailable: true };
-      }
-
-      const effectiveCount = Math.max(count, localWindows.get(key) || 0);
-      if (effectiveCount >= limit) {
-        return { allowed: false, remaining: 0 };
-      }
-
-      const nextCount = effectiveCount + 1;
-      if (localWindows.size > 1024) {
-        localWindows.delete(localWindows.keys().next().value);
-      }
-      localWindows.set(key, nextCount);
-
-      try {
-        await this.store.put(key, String(nextCount), { expirationTtl: windowSec });
-      } catch (err) {
-        // Cloudflare KV caps writes to the same key at ~1/sec; local counter already advanced.
-        console.warn('[RATE_LIMITER] KV write throttled:', err?.message || 'error');
-      }
-      return { allowed: true, remaining: limit - nextCount };
-    }
-
-    // Bounded in-memory fallback for zero-config local/reference deployments
-    if (localWindows.size > 1024) {
-      const oldestKey = localWindows.keys().next().value;
-      localWindows.delete(oldestKey);
-    }
-    const count = localWindows.get(key) || 0;
-    if (count >= limit) {
-      return { allowed: false, remaining: 0 };
-    }
-    localWindows.set(key, count + 1);
-    return { allowed: true, remaining: limit - count - 1 };
+  if (!request.body) {
+    return '';
   }
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {}
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+
+  if (totalBytes === 0) {
+    return '';
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
 }
 
 function resolveCorsOrigin(request, env) {
@@ -70,7 +82,7 @@ function resolveCorsOrigin(request, env) {
     : [];
 
   if (!configured.length || configured.includes('*')) {
-    return { allowed: true, headerValue: origin || '*' };
+    return { allowed: true, headerValue: origin || null };
   }
   if (!origin) {
     return { allowed: true, headerValue: null };
@@ -88,11 +100,10 @@ export default {
 
     try {
       const url = new URL(request.url);
-      const rateLimiter = new RateLimiter(env);
 
-      // Streamable HTTP MCP endpoint handles its own cross-origin CORS headers
+      // Streamable HTTP MCP endpoint handles its own origin-scoped CORS & RateLimit headers
       if (url.pathname === '/mcp') {
-        const mcpResp = await handleMcpRequest(request, env, ctx, requestId, rateLimiter);
+        const mcpResp = await handleMcpRequest(request, env, ctx, requestId);
         console.log(
           '[REQUEST]',
           JSON.stringify({
@@ -106,6 +117,56 @@ export default {
         return mcpResp;
       }
 
+      // Public A2A (Agent2Agent v0.3) JSON-RPC 2.0 endpoint
+      if (url.pathname === '/a2a') {
+        const a2aResp = await handleA2aRequest(request, env, ctx, requestId);
+        console.log(
+          '[REQUEST]',
+          JSON.stringify({
+            requestId,
+            path: url.pathname,
+            method: request.method,
+            status: a2aResp.status,
+            durationMs: Date.now() - startTime,
+          })
+        );
+        return a2aResp;
+      }
+
+      // RFC 9728 OAuth 2.0 Protected Resource Metadata for MCP client discovery
+      if (
+        (url.pathname === '/.well-known/oauth-protected-resource' ||
+          url.pathname === '/.well-known/oauth-protected-resource/mcp') &&
+        (request.method === 'GET' || request.method === 'HEAD')
+      ) {
+        const metadataBody =
+          request.method === 'HEAD'
+            ? null
+            : JSON.stringify(
+                {
+                  resource: 'https://api.neublink.com/mcp',
+                  resource_name: 'NeuBlink Guardrails MCP Gateway',
+                  resource_documentation: 'https://neublink.com/llms.txt',
+                  bearer_methods_supported: ['header'],
+                  scopes_supported: ['mcp:read', 'mcp:stage_write', 'mcp:triage'],
+                  authorization_servers: [],
+                },
+                null,
+                2
+              );
+        return new Response(metadataBody, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600',
+            Vary: 'Origin',
+            'X-Content-Type-Options': 'nosniff',
+            ...SECURITY_HEADERS,
+            'X-Request-ID': requestId,
+          },
+        });
+      }
+
       const cors = resolveCorsOrigin(request, env);
       const corsHeaders = {
         ...(cors.headerValue ? { 'Access-Control-Allow-Origin': cors.headerValue } : {}),
@@ -115,6 +176,7 @@ export default {
         Vary: 'Origin',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
+        ...SECURITY_HEADERS,
         'X-Request-ID': requestId,
       };
 
@@ -131,7 +193,7 @@ export default {
 
       let response;
       if (url.pathname.startsWith('/api/guardrails/')) {
-        response = await handleGuardrailsRoute(request, env, ctx, corsHeaders, requestId, rateLimiter);
+        response = await handleGuardrailsRoute(request, env, ctx, corsHeaders, requestId);
       } else if (url.pathname === '/api/health' && (request.method === 'GET' || request.method === 'HEAD')) {
         const workersAI = Boolean(env.AI);
         const durableObjectLedger = Boolean(env.GUARDRAILS_LEDGER);
@@ -145,6 +207,7 @@ export default {
                   workersAI,
                   durableObjectLedger,
                   mcpEndpoint: '/mcp',
+                  a2aEndpoint: '/a2a',
                 },
                 timestamp: new Date().toISOString(),
               }),
@@ -194,6 +257,7 @@ export default {
             'Content-Type': 'application/json',
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
+            ...SECURITY_HEADERS,
             'X-Request-ID': requestId,
           },
         }

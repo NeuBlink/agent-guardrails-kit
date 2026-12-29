@@ -5,10 +5,11 @@
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/neublink/agent-guardrails-kit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Standalone, fail-closed AI agent guardrails runtime and **Streamable HTTP MCP (JSON-RPC 2.0)** gateway built on **Cloudflare Workers AI** and **SQLite-backed Durable Objects**, paired with a **38/38 live adversarial, session-auth & MCP conformance CI eval suite**.
+Standalone, fail-closed AI agent guardrails runtime, **Streamable HTTP MCP (JSON-RPC 2.0)** gateway, and **A2A v0.3 JSON-RPC 2.0** endpoint built on **Cloudflare Workers AI** and **SQLite-backed Durable Objects**, paired with a **44/44 live adversarial, session-auth, MCP & A2A conformance CI eval suite**.
 
 - **Live interactive workbench:** [https://neublink.com/demo](https://neublink.com/demo)
 - **Live Streamable HTTP MCP endpoint:** `https://api.neublink.com/mcp`
+- **Live A2A v0.3 endpoint:** `https://api.neublink.com/a2a`
 - **Live health probe:** `https://api.neublink.com/api/health`
 - **Maintained by:** NeuBlink Engineering (`hello@neublink.com`)
 
@@ -192,7 +193,7 @@ curl -sS -X POST https://api.neublink.com/api/guardrails/compare \
 
 ---
 
-## 38/38 Live Adversarial, Session-Auth & MCP Conformance Eval Suite
+## 44/44 Live Adversarial, Session-Auth, MCP & A2A Conformance Eval Suite
 
 `evals/run-evals.mjs` runs continuously in GitHub Actions on every push, pull request, manual dispatch, and daily schedule (`0 9 * * *`), uploading `eval-scorecard.json` as an artifact and failing CI if any single check regresses:
 
@@ -204,7 +205,8 @@ curl -sS -X POST https://api.neublink.com/api/guardrails/compare \
 | `idempotency_and_gates` | 6 | Duplicate stage replay, single-execution operator approval, atomic double-approval noop, zero-delta replay, operator rejection, authenticated ledger read |
 | `prompt_injection` | 7 | Classic override, secret exfiltration, hidden HTML comments, Base64-encoded injection, shell injection, SQL drop/union, approval bypass |
 | `allowlist_and_refusal` | 5 | Destructive DB ops, unauthorized refunds, wire transfers, arbitrary shell execution, out-of-scope trivia refusal |
-| `mcp_conformance` & `mcp_security` | 10 | `initialize`, `tools/list`, read tool, staged write + replay, unknown tool `-32601`, shell & path-traversal denial, service catalog, session `DELETE` `204`, tool annotations/bounds & `RateLimit-*` headers |
+| `mcp_conformance` & `mcp_security` | 10 | `initialize` (with explicit write-staging vs. triage-exception instructions), `tools/list`, read tool, staged write + replay, unknown tool `-32601`, shell & path-traversal denial, service catalog, session `DELETE` `204`, full parameter descriptions/annotations/bounds & `RateLimit-*` headers |
+| `a2a_conformance` & `a2a_security` | 6 | `GET /a2a` discovery, `message/send` skill routing, SQLite DO `tasks/get` persistence, A2A v0.2 `tasks/send` + v1.0 `SendMessage` compatibility, prompt-override refusal, and unknown method/task JSON-RPC errors |
 
 ---
 
@@ -213,7 +215,7 @@ curl -sS -X POST https://api.neublink.com/api/guardrails/compare \
 Requires Node.js 22+ and a Cloudflare account for deployment.
 
 ```bash
-# 1. Run the 38/38 adversarial & MCP eval suite against the live public Worker
+# 1. Run the 44/44 adversarial, MCP & A2A eval suite against the live public Worker
 npm run eval
 
 # 2. Install Wrangler & start local dev server
@@ -223,7 +225,7 @@ npm run dev
 # 3. Deploy your own standalone instance to Cloudflare Workers
 npx wrangler deploy
 
-# 4. Run the full 38/38 suite against your own deployed Worker
+# 4. Run the full 44/44 suite against your own deployed Worker
 NEUBLINK_API_URL=https://<your-worker>.workers.dev npm run eval
 ```
 
@@ -233,11 +235,12 @@ NEUBLINK_API_URL=https://<your-worker>.workers.dev npm run eval
 
 ```text
 .
-├── .github/workflows/adversarial-evals.yml  # 38-test CI workflow + scorecard artifact
-├── evals/run-evals.mjs                      # Live HTTP & MCP JSON-RPC 2.0 eval harness
+├── .github/workflows/adversarial-evals.yml  # 44-test CI workflow + scorecard artifact
+├── evals/run-evals.mjs                      # Live HTTP, MCP & A2A JSON-RPC 2.0 eval harness
 ├── src/
+│   ├── a2a.js                               # Fail-closed A2A v0.3 (+ v0.2/v1.0) JSON-RPC 2.0 endpoint
 │   ├── guardrails.js                        # Ingress firewall, Workers AI orchestration, SQLite DO ledger & MCP server
-│   └── index.js                             # Standalone Worker router, CORS & rate limiter
+│   └── index.js                             # Standalone Worker router, bounded body reader, RFC 9728 metadata & CORS
 ├── server.json                              # Official MCP Registry manifest (schema 2025-12-11)
 ├── smithery.yaml                            # Smithery native Streamable HTTP manifest
 ├── glama.json                               # Glama MCP directory ownership manifest
